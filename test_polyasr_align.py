@@ -1,4 +1,4 @@
-from polyasr_align import group_chars_into_sentences
+from polyasr_align import group_chars_into_sentences, normalize_language
 
 
 def test_english_word_units_keep_forced_alignment_timestamps():
@@ -21,3 +21,15 @@ def test_character_units_keep_existing_path():
     got = group_chars_into_sentences(units, "你好。")
     assert got[0]["text"] == "你好。"
     assert (got[0]["start"], got[0]["end"]) == (0.2, 0.6)
+
+
+def test_language_codes_are_normalized_for_the_qwen_backend():
+    """The HTTP transcribe endpoint is OpenAI-compatible, where `language` is a
+    BCP-47 code. The Qwen backend validates full names and raised on "zh",
+    surfacing as a 500 on every dictation request (2026-11-24)."""
+    assert normalize_language("zh") == "Chinese"
+    assert normalize_language("zh-CN") == "Chinese"
+    assert normalize_language("zh-HK") == "Cantonese"
+    assert normalize_language("en") == "English"
+    assert normalize_language("Chinese") == "Chinese"
+    assert normalize_language(None) is None

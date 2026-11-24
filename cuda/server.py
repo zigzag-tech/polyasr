@@ -1079,7 +1079,12 @@ async def _transcribe_impl(file, model, language, context, response_format):
 
         kwargs = {"audio": tmp.name}
         if language:
-            kwargs["language"] = language
+            # This is an OpenAI-compatible endpoint, so `language` arrives as a
+            # BCP-47 code ("zh", "zh-CN") as often as a full name ("Chinese").
+            # The Qwen backend only accepts full names and raises on a code,
+            # which surfaced as a 500 on every `language=zh` request. The align
+            # path already normalizes; transcribe must too.
+            kwargs["language"] = polyasr_align.normalize_language(language)
         if context:
             kwargs["context"] = context
         loop = asyncio.get_event_loop()
