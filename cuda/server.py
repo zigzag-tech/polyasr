@@ -59,6 +59,7 @@ from asr_backends import load_backend  # noqa: E402
 from backend_config import BackendController, DEFAULTS, context_text  # noqa: E402
 from log_storage import prune_log_storage  # noqa: E402
 from asr_evidence import AsrEvidence, inventory as evidence_inventory  # noqa: E402
+from harmony_units import UNIT_ATTRIBUTES  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -502,10 +503,10 @@ def _free_asr_backend():
 _UNITS = {
     # footprint = VRAM bytes (weights + peak activation). Initial estimates from the
     # 2026-06-27 align OOM + /health; refine with livestack_node.measure_footprint().
-    "asr": ManagedUnit("asr", _load_asr_model, _free_asr_backend, footprint=8_000_000_000,
+    "asr": ManagedUnit("asr", _load_asr_model, _free_asr_backend, attributes=UNIT_ATTRIBUTES["asr"], footprint=8_000_000_000,
                        residency_policy=_RESIDENCY_TIERS[_asr_tier]),
-    "align": ManagedUnit("align", _load_align_model, free_cuda, footprint=3_000_000_000),
-    "diarize": ManagedUnit("diarize", _load_diarize_model, free_cuda, footprint=2_500_000_000),
+    "align": ManagedUnit("align", _load_align_model, free_cuda, attributes=UNIT_ATTRIBUTES["align"], footprint=3_000_000_000),
+    "diarize": ManagedUnit("diarize", _load_diarize_model, free_cuda, attributes=UNIT_ATTRIBUTES["diarize"], footprint=2_500_000_000),
 }
 manager = None      # polycore.ModelManager: inert below, replaced by _attach_livestack()
 residence = None    # LivestackCoordinator (None until _attach_livestack())

@@ -48,6 +48,7 @@ import polyasr_align  # noqa: E402
 import polyasr_public_errors as pub  # noqa: E402
 import polyasr_diarize  # noqa: E402
 from asr_evidence import AsrEvidence, inventory as evidence_inventory  # noqa: E402
+from harmony_units import UNIT_ATTRIBUTES  # noqa: E402
 
 os.environ["PATH"] = "/opt/homebrew/bin:" + os.environ.get("PATH", "")
 
@@ -599,10 +600,10 @@ def _load_diarize_model():
 # estimates; refine with livestack_node.measure_footprint(). All units yield
 # to Harmony; a dictation service must not impose a permanent GPU floor.
 _UNITS = {
-    "asr": ManagedUnit("asr", _load_asr_model, free_mlx, footprint=5_000_000_000,
+    "asr": ManagedUnit("asr", _load_asr_model, free_mlx, attributes=UNIT_ATTRIBUTES["asr"], footprint=5_000_000_000,
                        residency_policy=ResidencyPolicy.UNPINNED),
-    "align": ManagedUnit("align", _load_align_models, free_mlx, footprint=3_000_000_000),
-    "diarize": ManagedUnit("diarize", _load_diarize_model, free_mlx, footprint=2_500_000_000),
+    "align": ManagedUnit("align", _load_align_models, free_mlx, attributes=UNIT_ATTRIBUTES["align"], footprint=3_000_000_000),
+    "diarize": ManagedUnit("diarize", _load_diarize_model, free_mlx, attributes=UNIT_ATTRIBUTES["diarize"], footprint=2_500_000_000),
 }
 # The manager + residency policy (LocalCoordinator standalone, or livestack's
 # LivestackCoordinator) is wired by attach() once `app` exists, below.
