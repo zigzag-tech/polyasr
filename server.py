@@ -2656,6 +2656,15 @@ async def ws_transcribe(ws: WebSocket):
                 })
                 break
 
+        # Close with 1000 once the loop ends (after `final`, or after reporting
+        # an unsupported message). Returning without a close frame drops the
+        # connection: the Harmony facade read that as ConnectionClosedError and
+        # the speech router logged every served dictation as 503 (2026-12-15).
+        try:
+            await ws.close(code=1000)
+        except Exception:
+            pass
+
     except WebSocketDisconnect:
         log.info("WebSocket client disconnected")
         slog.event("disconnect", {

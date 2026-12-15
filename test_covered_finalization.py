@@ -256,6 +256,28 @@ def test_short_utterance_still_returns_the_tail(client, decoder):
     assert final["recognizedThroughSeq"] == seq
 
 
+def test_a_served_session_closes_with_1000(client, decoder):
+    """2026-12-15: after `final` the handler returned without a close frame, the
+    Harmony facade read the dropped connection as ConnectionClosedError, and the
+    speech router logged every served dictation as 503."""
+    with client.websocket_connect("/ws/transcribe") as ws:
+        start(ws, "sess-close")
+        seq = send_utterance(ws, seconds=2)
+        ws.send_text(json.dumps({
+            "type": "stop",
+            "protocol": server.ASR_PROTOCOL_VERSION,
+            "sessionId": "sess-close",
+            "stopId": "sess-close-stop-1",
+            "finalCapturedSeq": seq,
+        }))
+        drain_until(ws, "final")
+        after = ws.receive()
+        while after.get("type") == "websocket.send":
+            after = ws.receive()
+
+    assert after == {"type": "websocket.close", "code": 1000, "reason": ""}, after
+
+
 def test_repeated_stop_is_answered_from_the_cache(client, decoder):
     spy = decoder
     with client.websocket_connect("/ws/transcribe") as ws:
