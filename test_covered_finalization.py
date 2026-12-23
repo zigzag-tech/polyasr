@@ -742,3 +742,38 @@ def test_ledger_does_not_count_the_attack_window_twice():
     assert led.covered_through_bytes() == 480
     # And the segment is credited from where the onset really began.
     assert led.consumed == 480
+
+
+@pytest.mark.parametrize("extra, joined", [(1.0, True), (6.0, False)])
+def test_short_tail_is_decoded_with_the_segment_before_it(client, decoder, extra, joined):
+    """A scrap decoded alone comes back as invented or somebody else's words."""
+    spy = decoder
+    with client.websocket_connect("/ws/transcribe") as ws:
+        start(ws, f"sess-scrap-{extra}")
+        seq = send_utterance(ws, seconds=12)  # three 3 s segments: commits a prefix
+        deadline = time.time() + 5
+        while not spy.calls or max(spy.calls) < 8:
+            assert time.time() < deadline, "no stable prefix was committed"
+            time.sleep(0.05)
+        time.sleep(0.2)
+        payload = speech(CHUNK_BYTES)
+        for _ in range(int(extra * 10)):
+            ws.send_bytes(audio_frame(seq, payload))
+            seq += 1
+        at_stop = spy.mark()
+        ws.send_text(json.dumps({
+            "type": "stop",
+            "protocol": server.ASR_PROTOCOL_VERSION,
+            "sessionId": f"sess-scrap-{extra}",
+            "stopId": f"sess-scrap-{extra}-stop",
+            "finalCapturedSeq": seq,
+        }))
+        final = drain_until(ws, "final")
+    assert final["recognizedThroughSeq"] == seq
+    stop = spy.calls[at_stop:]
+    if joined:
+        assert max(stop) >= 8, f"the scrap was decoded without context: {stop}"
+        # The last segment's first decode is replaced, not repeated.
+        assert final["text"] == f"seg{len(spy.calls)}"
+    else:
+        assert not stop or max(stop) < 8, f"a normal tail must stay cheap: {stop}"

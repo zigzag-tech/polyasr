@@ -1558,6 +1558,10 @@ STABLE_COMMIT_MIN_BYTES = int(ASR_STABLE_COMMIT_MIN_SEC * BYTES_PER_SEC)
 # almost always in flight, the prefix never advances, and stop pays for the
 # whole utterance after all — exactly the cost this is here to remove.
 STABLE_COMMIT_MAX_BYTES = 2 * STABLE_COMMIT_MIN_BYTES
+# A tail this short is not decoded on its own: with no speech before it the model
+# invents words from a breath ("有点莫名其妙。" out of 0.1 s), or types whoever is
+# talking nearby after the user has finished. It is decoded with the last segment.
+SHORT_TAIL_BYTES = int(float(_env("SHORT_TAIL_SEC", "3")) * BYTES_PER_SEC)
 
 
 class CoverageLedger:
@@ -1781,6 +1785,8 @@ async def ws_transcribe(ws: WebSocket):
     # Stable recognized prefix (see AsrProtocolSession) and the in-flight commit.
     stable_text = ""
     stable_bytes = 0
+    # (start byte, stable text before it) of the last committed segment.
+    last_segment = None
     commit_task = None
     # Highest `upto` whose commit decoded to nothing. Retrying the identical
     # range would spin; the range has to grow before it is worth another pass.
@@ -2153,7 +2159,7 @@ async def ws_transcribe(ws: WebSocket):
 
     async def run_stable_commit(start: int, upto: int) -> None:
         """Decode one immutable segment of accepted audio, once."""
-        nonlocal stable_text, stable_bytes, stable_commit_empty_upto
+        nonlocal stable_text, stable_bytes, stable_commit_empty_upto, last_segment
         segment = bytes(gated_audio[start:upto])
         began = time.monotonic()
         text = (
@@ -2175,6 +2181,7 @@ async def ws_transcribe(ws: WebSocket):
                 "decode_ms": int((time.monotonic() - began) * 1000),
             })
             return
+        last_segment = (start, stable_text)
         stable_bytes = upto
         stable_text = join_transcript(stable_text, text)
         sync_protocol_session()
@@ -2246,7 +2253,15 @@ async def ws_transcribe(ws: WebSocket):
                 log.exception("Partial transcription failed before final")
         tail = bytes(gated_audio[stable_bytes:])
         tail_text = ""
-        reused = (
+        prefix_text = stable_text
+        joined = ""
+        if last_segment is not None and 0 < len(tail) < SHORT_TAIL_BYTES:
+            joined = (
+                await _transcribe_buffer(
+                    bytearray(gated_audio[last_segment[0]:]), context=asr_context)
+                or ""
+            ).strip()
+        reused = not joined and (
             partial_decode is not None
             and partial_decode[0] == stable_bytes
             and partial_decode[1] == tail
@@ -2254,7 +2269,9 @@ async def ws_transcribe(ws: WebSocket):
         # No length floor: the tail is the end of the utterance and a floor here
         # silently drops a short last word. The decoder is the judge of whether
         # there are words in it.
-        if reused:
+        if joined:
+            prefix_text, tail_text = last_segment[1], joined
+        elif reused:
             # Same bytes, same context, same model: the partial's decode is the
             # tail decode, so the final covers exactly what it would have.
             tail_text = partial_decode[2]
@@ -2263,13 +2280,14 @@ async def ws_transcribe(ws: WebSocket):
                 await _transcribe_buffer(bytearray(tail), context=asr_context)
                 or ""
             ).strip()
-        final_text = join_transcript(stable_text, tail_text)
+        final_text = join_transcript(prefix_text, tail_text)
         if final_text:
             slog.event("final_incremental", {
                 "stable_sec": stable_bytes / BYTES_PER_SEC,
                 "tail_sec": len(tail) / BYTES_PER_SEC,
                 "reused_stable": bool(stable_text),
                 "reused_partial_decode": reused,
+                "tail_joined_last_segment": bool(joined),
             })
             return final_text, recognized_frontier()
         # Short commands can fall below the VAD commit threshold, leaving
