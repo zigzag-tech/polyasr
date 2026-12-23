@@ -1180,7 +1180,8 @@ async def transcribe(
                     raise ModelUnavailable(str(e)) from e
                 result = sess.transcribe(tmp.name, **kwargs)
                 if ASR_BACKEND_NAME == "r2t2-mlx" and getattr(result, "text", None):
-                    result.text = result.text.split("|", 1)[0]
+                    import dataclasses
+                    result = dataclasses.replace(result, text=result.text.split("|", 1)[0])
                 return result
         result = await _run_on_gpu(run_batch_transcribe)
         _clear_mlx_cache()

@@ -141,11 +141,18 @@ class R2T2Backend:
         self.max_transcript_chars = max_transcript_chars
 
     def transcribe(self, **kwargs):
+        import dataclasses
         results = self.model.transcribe(**kwargs)
+        out = []
         for r in results or []:
-            if getattr(r, "text", None) and "|" in r.text:
-                r.text = r.text.split("|", 1)[0]
-        return results
+            text = getattr(r, "text", None)
+            if text and "|" in text:
+                if dataclasses.is_dataclass(r):
+                    r = dataclasses.replace(r, text=text.split("|", 1)[0])
+                else:
+                    r.text = text.split("|", 1)[0]
+            out.append(r)
+        return out
 
     def _new_state(self, context: str):
         return self.model.init_streaming_state(
