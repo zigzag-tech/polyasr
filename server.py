@@ -70,13 +70,13 @@ def _envflag(name: str, default: str) -> bool:
 
 
 MODEL_NAME = _env("MODEL", "Qwen/Qwen3-ASR-0.6B")
-ASR_BACKEND_NAME = _env("BACKEND_NAME") or (
+ASR_BACKEND_NAME = _env("BACKEND_NAME", "") or (
     "r2t2-mlx" if "confucius4-r2t2" in MODEL_NAME.lower() else "qwen-mlx"
 )
 
 
 def _resolve_model_revision() -> str:
-    explicit = _env("MODEL_REVISION")
+    explicit = _env("MODEL_REVISION", "")
     if explicit:
         return explicit
     if MODEL_NAME == "Qwen/Qwen3-ASR-1.7B":
