@@ -434,12 +434,19 @@ def _load_align_model():
     """Loader for the forced-alignment model (managed unit 'align'): an ASR
     model bundled with the forced aligner so transcribe(return_time_stamps=True)
     emits per-char timestamps."""
-    qwen_model = _asr_settings()["qwen"]["model"]
-    log.info("Loading aligner %s + %s on %s ...", qwen_model, ALIGNER_MODEL, DEVICE)
-    import torch
+    settings = _asr_settings()
+    selected = settings[settings["backend"]]
+    align_asr_model = selected["model"]
+    try:
+        from huggingface_hub import snapshot_download
+        align_asr_path = snapshot_download(repo_id=align_asr_model, revision=selected["revision"])
+    except Exception:
+        align_asr_path = align_asr_model
+    log.info("Loading aligner %s + %s on %s (backend=%s) ...",
+             align_asr_path, ALIGNER_MODEL, DEVICE, settings["backend"])
     from qwen_asr import Qwen3ASRModel
     model = Qwen3ASRModel.from_pretrained(
-        qwen_model,
+        align_asr_path,
         dtype=_torch_dtype(),
         device_map=DEVICE,
         # Dense Chinese narration in a 270s chunk can be ~600-1200 chars; 256
@@ -864,9 +871,14 @@ def _attach_livestack() -> None:
             name = backend_controller.active or cfg["backend"]
             selected = cfg[name]
             streaming = "native" if name == "r2t2" or selected.get("native_streaming") else "synthetic"
-            return evidence_inventory(backend=name, model=selected["model"],
-                                      model_revision=selected["revision"], streaming=streaming,
-                                      evidence=_asr_evidence)
+            from harmony_units import model_family
+            inv = evidence_inventory(backend=name, model=selected["model"],
+                                     model_revision=selected["revision"], streaming=streaming,
+                                     evidence=_asr_evidence)
+            align_model = _align_asr_model_id()
+            inv["align_model"] = align_model
+            inv["align_family"] = model_family(align_model)
+            return inv
 
         manager, residence = attach(app, host_id=HOST_ID, kind="polyasr", units=_UNITS,
                                     idle_seconds=IDLE_EVICT_SECONDS, coload=COLOAD,
@@ -1191,7 +1203,13 @@ def align_local_path(path: Path, language: Optional[str], max_chunk_seconds: int
     }
 
 
-_ALIGN_MODEL_LABEL = f"{DEFAULTS['qwen']['model']} + {ALIGNER_MODEL}"
+def _align_asr_model_id() -> str:
+    settings = _asr_settings()
+    return settings[settings["backend"]]["model"]
+
+
+def _align_model_label() -> str:
+    return f"{_align_asr_model_id()} + {ALIGNER_MODEL}"
 
 
 def _offset_segments(segments: list[dict], offset: float) -> list[dict]:
@@ -1265,7 +1283,7 @@ async def align(
         result = await loop.run_in_executor(
             None, align_local_path, Path(tmp.name), language, int(max_chunk_seconds)
         )
-        result["model"] = _ALIGN_MODEL_LABEL
+        result["model"] = _align_model_label()
         log.info("Aligned in %.2fs: %d segments, %d chars",
                  time.monotonic() - t0, len(result["segments"]), len(result["text"]))
         return JSONResponse(result)
@@ -1374,7 +1392,7 @@ async def align_manifest(payload: dict = Body(...)):
     except Exception as e:
         log.exception("Manifest alignment failed")
         raise pub.PublicError("internal", detail=repr(e))
-    result["model"] = _ALIGN_MODEL_LABEL
+    result["model"] = _align_model_label()
     log.info("Aligned manifest (%d entries) in %.2fs: %d segments, %d chars",
              len(items), time.monotonic() - t0,
              len(result["segments"]), len(result["text"]))
