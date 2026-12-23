@@ -8,6 +8,7 @@ importing torch or MLX.
 """
 import json
 import os
+import sys
 from pathlib import Path
 
 UNIT_ATTRIBUTES = {
@@ -27,7 +28,7 @@ def model_family(model: str) -> str:
 
 
 def _configured_asr_model() -> str:
-    if os.environ.get("POLYASR_MODEL"):
+    if sys.platform == "darwin" and os.environ.get("POLYASR_MODEL"):
         return os.environ["POLYASR_MODEL"]
     here = Path(__file__).resolve().parent
     for candidate in (Path.cwd() / "asr-config.json", here / "asr-config.json",
