@@ -70,7 +70,32 @@ def _envflag(name: str, default: str) -> bool:
 
 
 MODEL_NAME = _env("MODEL", "Qwen/Qwen3-ASR-0.6B")
-MODEL_REVISION = "5eb144179a02acc5e5ba31e748d22b0cf3e303b0"
+ASR_BACKEND_NAME = _env("BACKEND_NAME", "") or (
+    "r2t2-mlx" if "confucius4-r2t2" in MODEL_NAME.lower() else "qwen-mlx"
+)
+
+
+def _resolve_model_revision() -> str:
+    explicit = _env("MODEL_REVISION", "")
+    if explicit:
+        return explicit
+    if MODEL_NAME == "Qwen/Qwen3-ASR-1.7B":
+        return "5eb144179a02acc5e5ba31e748d22b0cf3e303b0"
+    if os.path.isdir(MODEL_NAME):
+        return MODEL_REVISION_LOCAL
+    cache_root = Path(os.environ.get("HF_HOME", str(Path.home() / ".cache" / "huggingface"))) / "hub"
+    cache_dir = cache_root / ("models--" + MODEL_NAME.replace("/", "--"))
+    ref = cache_dir / "refs" / "main"
+    try:
+        return ref.read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    snapshots = sorted((cache_dir / "snapshots").glob("*"), reverse=True) if (cache_dir / "snapshots").is_dir() else []
+    return snapshots[0].name if snapshots else "unknown"
+
+
+MODEL_REVISION_LOCAL = "local-" + MODEL_NAME.replace("/", "_")[:32]
+MODEL_REVISION = _resolve_model_revision()
 _asr_evidence = AsrEvidence()
 # MLX forced-alignment models (loaded lazily by /v1/align). The aligner needs an
 # ASR model + a separate forced-aligner model, both via mlx_audio.stt.
@@ -936,9 +961,13 @@ def _attach_livestack() -> None:
         # broker cannot infer (a POST shows it our source address, not what we
         # listen on), and it is the same value we hand uvicorn at the bottom.
         def _inventory() -> dict:
-            return evidence_inventory(backend="qwen-mlx", model=MODEL_NAME,
-                                      model_revision=MODEL_REVISION, streaming="synthetic",
-                                      evidence=_asr_evidence)
+            from harmony_units import model_family
+            inv = evidence_inventory(backend=ASR_BACKEND_NAME, model=MODEL_NAME,
+                                     model_revision=MODEL_REVISION, streaming="synthetic",
+                                     evidence=_asr_evidence)
+            inv["align_model"] = ALIGN_ASR_MODEL
+            inv["align_family"] = model_family(ALIGN_ASR_MODEL)
+            return inv
 
         manager, residence = attach(app, host_id=HOST_ID, kind="polyasr", units=_UNITS,
                                     idle_seconds=IDLE_EVICT_SECONDS, coload=COLOAD,
@@ -1149,7 +1178,10 @@ async def transcribe(
                     sess = get_session()
                 except Exception as e:
                     raise ModelUnavailable(str(e)) from e
-                return sess.transcribe(tmp.name, **kwargs)
+                result = sess.transcribe(tmp.name, **kwargs)
+                if ASR_BACKEND_NAME == "r2t2-mlx" and getattr(result, "text", None):
+                    result.text = result.text.split("|", 1)[0]
+                return result
         result = await _run_on_gpu(run_batch_transcribe)
         _clear_mlx_cache()
 
@@ -3033,7 +3065,10 @@ async def _transcribe_buffer(audio_buffer: bytearray, context: str = "") -> str:
         if (result.text or "").strip():
             global _last_good_transcribe_monotonic
             _last_good_transcribe_monotonic = time.monotonic()
-        return result.text
+        text = result.text or ""
+        if ASR_BACKEND_NAME == "r2t2-mlx":
+            text = text.split("|", 1)[0]
+        return text
     except ModelUnavailable:
         # The model could not be LOADED. This must never look like silence: an
         # empty transcript is a lie the whole stack downstream inherits (partials
