@@ -26,3 +26,13 @@ def test_evidence_rejects_unknown_metrics_and_unbounded_configuration():
     evidence = AsrEvidence()
     with pytest.raises(ValueError):
         evidence.observe("accuracy", .9)
+
+
+def test_inventory_publishes_flat_fields_for_fleet_admit_requires():
+    from harmony_units import model_family
+    got = inventory(backend="r2t2", model="netease-youdao/Confucius4-R2T2",
+                    model_revision="rev", streaming="native", evidence=AsrEvidence())
+    assert got["asr_family"] == "confucius4-r2t2"
+    assert got["asr_model"] == "netease-youdao/Confucius4-R2T2"
+    assert got["asr_backend"] == "r2t2"
+    assert model_family("Qwen/Qwen3-ASR-1.7B") == "qwen3-asr"

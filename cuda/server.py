@@ -1156,6 +1156,8 @@ def align_local_path(path: Path, language: Optional[str], max_chunk_seconds: int
                 continue
             r = results[0]
             chunk_text = r.text or ""
+            if _asr_settings()["backend"] == "r2t2":
+                chunk_text = chunk_text.split("|", 1)[0]
             if not detected_language:
                 detected_language = getattr(r, "language", None) or language or "auto"
             merged_text_parts.append(chunk_text)

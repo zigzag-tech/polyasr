@@ -51,4 +51,6 @@ def inventory(*, backend: str, model: str, model_revision: str, streaming: str,
     asr = {"backend": backend, "model": model, "model_revision": model_revision,
            "streaming": streaming, "languages": ["multilingual"]}
     asr.update(evidence.observations(model_revision))
-    return {"asr": asr}
+    from harmony_units import model_family
+    return {"asr": asr, "asr_model": model, "asr_backend": backend,
+            "asr_family": model_family(model)}
