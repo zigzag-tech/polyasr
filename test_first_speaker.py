@@ -91,3 +91,9 @@ def test_a_failed_decode_is_not_taken_for_silence(monkeypatch):
 def test_the_normal_server_never_sends_an_opening(monkeypatch):
     calls, text = dictate(monkeypatch, False, lambda n, sec, o: f"p{n}")
     assert all(o is None for _, o in calls) and text == "p1 p2 p3"
+
+
+def test_a_long_tail_is_decoded_whole_behind_the_opening(monkeypatch):
+    calls, text = dictate(monkeypatch, True, lambda n, sec, o: f"p{n}", seconds=(9, 1, 17))
+    assert max(sec for sec, _ in calls) > server.STOP_DECODE_MAX_CHUNK_SEC
+    assert [o is None for _, o in calls].count(True) == 1

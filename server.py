@@ -127,6 +127,13 @@ ALIGN_MAX_CHUNK_SECONDS_CAP = max(1, int(_env("ALIGN_MAX_CHUNK_SECONDS_CAP", "15
 def _cap_align_chunk_seconds(value) -> int:
     return max(1, min(int(value), ALIGN_MAX_CHUNK_SECONDS_CAP))
 
+# Maximum audio bytes an `ack` may run ahead of decode. When GPU decode lags,
+# `ackSeq` trails it so client backlog failover measures real decode lag.
+ACK_DECODE_LEAD_SEC = float(_env('ACK_DECODE_LEAD_SEC', '2.0'))
+# Max audio seconds per non-streaming model call at stop. Qwen returns '' (empty
+# decode, no error) on a >30s single numpy blob.
+STOP_DECODE_MAX_CHUNK_SEC = float(_env('STOP_DECODE_MAX_CHUNK_SEC', '15.0'))
+
 # Single dedicated GPU worker thread. MLX's Metal stream is THREAD-LOCAL: the
 # stream is created on whichever thread first evaluates a graph, and any later
 # op on a different thread raises "There is no Stream(gpu, N) in current
@@ -1888,6 +1895,9 @@ async def ws_transcribe(ws: WebSocket):
     # stop's tail is byte-identical, that decode IS the tail decode.
     partial_decode = None
     closing = False
+    final_emitted = False
+    socket_gone = False
+    last_sent_ack_seq = -1
     loop = asyncio.get_event_loop()
     slog = SessionLogger("ws")
     protocol_session: Optional[AsrProtocolSession] = None
@@ -1911,8 +1921,10 @@ async def ws_transcribe(ws: WebSocket):
     asr_context = ""
 
     async def send_json(payload: dict) -> None:
-        nonlocal evidence_first_partial
+        nonlocal evidence_first_partial, final_emitted, socket_gone
         message_type = payload.get("type")
+        if message_type in ("final", "stopExpired"):
+            final_emitted = True
         if message_type == "partial" and payload.get("text") and not evidence_first_partial:
             _asr_evidence.observe("first_partial_ms", (time.monotonic() - evidence_started) * 1000)
             evidence_first_partial = True
@@ -1922,7 +1934,12 @@ async def ws_transcribe(ws: WebSocket):
         elif message_type == "error":
             _asr_evidence.observe("failure", 1)
         async with send_lock:
-            await ws.send_json(payload)
+            try:
+                await ws.send_json(payload)
+            except (RuntimeError, WebSocketDisconnect) as exc:
+                # Transport closed underneath a background drain/emit: never let
+                # socket teardown errors abort decode cursor or finalization.
+                socket_gone = True
 
     def sync_protocol_session() -> None:
         if protocol_session is None:
@@ -1971,16 +1988,48 @@ async def ws_transcribe(ws: WebSocket):
         stable_bytes = sess.stable_bytes
         opening = sess.opening
 
-    async def send_protocol_ack() -> None:
+    def ack_frontier_seq() -> int:
+        """Highest contiguous seq this socket may ack without getting too far ahead
+        of what decode has actually consumed (bounded by ACK_DECODE_LEAD_SEC)."""
         if protocol_session is None:
+            return -1
+        hi = protocol_session.highest_contiguous_seq
+        if hi < 0:
+            return -1
+        lo = max(-1, min(last_sent_ack_seq, hi))
+        dec_seq = protocol_session.decoded_seq
+        lead_bytes = max(3200, int(BYTES_PER_SEC * 2 * ACK_DECODE_LEAD_SEC))
+        target = max(dec_seq - 1, lo)
+        if dec_seq <= hi:
+            acc = 0
+            s = dec_seq
+            while s <= hi:
+                b = protocol_session.chunks.get(s)
+                if b is None:
+                    break
+                if acc > 0 and acc + len(b) > lead_bytes:
+                    break
+                acc += len(b)
+                if s > target:
+                    target = s
+                s += 1
+        return min(hi, max(lo, target))
+
+    async def send_protocol_ack() -> None:
+        nonlocal last_sent_ack_seq
+        if protocol_session is None:
+            return
+        seq = ack_frontier_seq()
+        if seq <= last_sent_ack_seq:
             return
         await send_json({
             "type": "ack",
             "protocol": ASR_PROTOCOL_VERSION,
             "sessionId": protocol_session.session_id,
-            "ackSeq": protocol_session.highest_contiguous_seq,
+            "ackSeq": seq,
             "decodedSeq": protocol_session.decoded_seq - 1,
         })
+        last_sent_ack_seq = seq
 
     def received_frontier() -> int:
         """Everything that ARRIVED, in the client's units.
@@ -2097,7 +2146,7 @@ async def ws_transcribe(ws: WebSocket):
 
     async def emit_partial(text: str, audio_sec: Optional[float] = None) -> None:
         nonlocal last_partial_text, partials_emitted
-        if closing or not text or text == last_partial_text:
+        if final_emitted or socket_gone or not text or text == last_partial_text:
             return
         delta = None
         if text.startswith(last_partial_text):
@@ -2392,7 +2441,11 @@ async def ws_transcribe(ws: WebSocket):
             # tail decode, so the final covers exactly what it would have.
             tail_text = partial_decode[2]
         elif tail:
-            tail_text = (await decode_piece(tail, stable_bytes) or "").strip()
+            tail_text = (
+                await (decode_piece(tail, stable_bytes) if FIRST_SPEAKER
+                       else _transcribe_chunked(tail, asr_context))
+                or ""
+            ).strip()
         final_text = join_transcript(stable_text, tail_text)
         if final_text:
             slog.event("final_incremental", {
@@ -2406,7 +2459,7 @@ async def ws_transcribe(ws: WebSocket):
         # `gated_audio` empty while `raw_audio` holds the whole utterance.
         if len(raw_audio) >= int(BYTES_PER_SEC * 0.3):
             final_text = (
-                await _transcribe_buffer(raw_audio, context=asr_context)
+                await _transcribe_chunked(bytes(raw_audio), asr_context)
                 or ""
             ).strip()
             if final_text:
@@ -2519,6 +2572,7 @@ async def ws_transcribe(ws: WebSocket):
             sess.decoded_seq = seqs[-1] + 1
             sess.updated = time.monotonic()
             sync_protocol_session()
+            await send_protocol_ack()
 
     async def run_decoder_guarded() -> None:
         nonlocal decoder_error
@@ -2801,7 +2855,7 @@ async def ws_transcribe(ws: WebSocket):
                         source = "native_stream"
                         if not final_text and len(raw_audio) >= int(BYTES_PER_SEC * 0.3):
                             final_text = (
-                                await _transcribe_buffer(raw_audio, context=asr_context)
+                                await _transcribe_chunked(bytes(raw_audio), asr_context)
                                 or ""
                             ).strip()
                             if final_text:
@@ -2970,6 +3024,7 @@ async def ws_transcribe(ws: WebSocket):
             pass
     finally:
         closing = True
+        socket_gone = True
         # Decode frames already accepted before disconnect so a resume picks
         # up at a consistent staging/ledger frontier; bounded so a stalled GPU
         # cannot hang socket teardown.
@@ -3266,6 +3321,34 @@ async def _keepwarm_loop():
                 log.info("keepwarm tick (%.2fs)", time.monotonic() - t0)
         except Exception:
             log.exception("keepwarm transcription failed")
+
+
+async def _transcribe_chunked(audio_bytes, context: str = "") -> str:
+    """Decode arbitrary-length PCM16 via `_transcribe_buffer` in bounded pieces.
+
+    Non-streaming Qwen3-ASR silently returns '' (immediate EOS, no exception) when
+    handed a single >30 s blob — observed on zz-joe for a 60 s stop tail. Returns
+    "" when any non-silent sub-piece decodes empty so the caller never claims
+    coverage over words the decoder dropped; silent pieces may be empty.
+
+    A first-speaker model gets the audio whole: a later chunk would not hold the
+    speaker's opening, and writing nothing for one is a valid answer.
+    """
+    if not audio_bytes:
+        return ""
+    if FIRST_SPEAKER:
+        return await _transcribe_buffer(bytearray(audio_bytes), context=context) or ""
+    step = int(max(1.0, float(STOP_DECODE_MAX_CHUNK_SEC)) * BYTES_PER_SEC)
+    out = ""
+    for off in range(0, len(audio_bytes), step):
+        piece = bytes(audio_bytes[off:off + step])
+        piece_text = (await _transcribe_buffer(bytearray(piece), context=context) or "").strip()
+        if not piece_text and any(piece):
+            log.warning("stop decode segment empty on non-silent audio (len=%.1fs); refusing false coverage",
+                        len(piece) / BYTES_PER_SEC)
+            return ""
+        out = join_transcript(out, piece_text)
+    return out
 
 
 async def _transcribe_buffer(audio_buffer: bytearray, context: str = "",
