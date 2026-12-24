@@ -88,3 +88,76 @@ def test_interactive_transcribe_lock_acquired_before_multichunk_align_finishes(m
         assert result["text"] == "你好你好你好"
 
     asyncio.run(main())
+
+
+def test_back_to_back_align_threads_cannot_starve_interactive_lock(monkeypatch):
+    import time as _t
+    import polyasr_align
+
+    assert isinstance(server._transcribe_lock, polyasr_align.PriorityGpuLock)
+
+    class AsrOut2:
+        text = "你好"
+        language = "zh"
+        time_stamps = []
+
+    class FakeAsr2:
+        def generate(self, *a, **kw):
+            _t.sleep(0.03)
+            return AsrOut2()
+
+    class Item2:
+        text = "你"
+        start_time = 0.0
+        end_time = 0.5
+
+    class AlResult2:
+        items = [Item2()]
+
+    class FakeAlign2:
+        def generate(self, *a, **kw):
+            return [AlResult2()]
+
+    class FakeCudaModel2:
+        def transcribe(self, **kw):
+            _t.sleep(0.03)
+            return [AsrOut2()]
+
+    from contextlib import contextmanager
+
+    class FakeMgr2:
+        def ensure(self, name):
+            return (FakeAsr2(), FakeAlign2())
+
+        @contextmanager
+        def run_scope(self, name):
+            yield FakeCudaModel2()
+
+    monkeypatch.setattr(server, "manager", FakeMgr2())
+    stop = threading.Event()
+    errors = []
+
+    def worker(i):
+        while not stop.is_set():
+            try:
+                server._align_one_chunk((0, 0.0, Path(f"/tmp/c{i}.wav")), None, 30)
+            except Exception as e:
+                errors.append(e)
+                stop.set()
+
+    ws = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for w in ws:
+        w.start()
+    try:
+        waits = []
+        for _ in range(6):
+            t0 = _t.monotonic()
+            with server._transcribe_lock:
+                waits.append(_t.monotonic() - t0)
+                _t.sleep(0.01)
+        assert max(waits) < 0.4, f"interactive lock starved by align threads: {waits}"
+    finally:
+        stop.set()
+        for w in ws:
+            w.join(timeout=3)
+    assert not errors, errors
