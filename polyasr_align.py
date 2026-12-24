@@ -373,6 +373,23 @@ class PriorityGpuLock:
         self.release()
 
     @contextmanager
+    def interactive_intent(self):
+        """Register interactive intent BEFORE queueing on a single-thread executor.
+
+        Never blocks waiting for the GPU lock, so an executor job holding intent
+        cannot deadlock against an in-flight batch chunk; batch_scope() simply
+        refuses to start a NEW batch chunk until the intent count drops to zero.
+        """
+        with self._cond:
+            self._interactive_waiters += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._interactive_waiters -= 1
+                self._cond.notify_all()
+
+    @contextmanager
     def batch_scope(self):
         with self._cond:
             self._batch_waiters += 1
