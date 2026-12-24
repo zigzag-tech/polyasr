@@ -307,6 +307,13 @@ Speaker filtering constants (`VAD_THRESHOLD` 0.5, `SPEAKER_SIM_THRESHOLD` 0.70,
 `MIN_EMBED_SEC` 1.0, `MIN_COMMIT_SEC` 1.5, `COMMIT_SILENCE_WINDOWS` 4) are
 defined in the server source.
 
+**First-speaker mode** (`POLYASR_FIRST_SPEAKER=1`, MLX server, off by default) is for a unit whose
+model was trained to write only the person who speaks first. The speaker gate above is off: the model
+decides whose words count. A long dictation is still decoded in pieces, and every later piece is decoded
+behind the first one, whose text is already known (`first_speaker.py`), so the model can tell who the
+speaker is. A piece where only others talk adds nothing. Do not set it for an ordinary model: that one
+would write everybody.
+
 ## Session Logs
 
 Each WebSocket session is archived under
