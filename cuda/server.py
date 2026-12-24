@@ -124,6 +124,14 @@ _voice_encoder = None
 # transcription. get_session()/manager.ensure() are always called while holding
 # it (or from within a run_transcribe closure that holds it).
 _transcribe_lock = polyasr_align.PriorityGpuLock()
+# Hard ceiling on one alignment chunk's audio length, even when a caller asks
+# for more. Warm 30 s chunks hold the GPU lock ~1.2 s on R2T2; 15 s bounds the
+# uninterrupted batch hold well inside Benchday's 4 s backlog threshold.
+ALIGN_MAX_CHUNK_SECONDS_CAP = max(1, int(_env("ALIGN_MAX_CHUNK_SECONDS_CAP", "15")))
+
+
+def _cap_align_chunk_seconds(value) -> int:
+    return max(1, min(int(value), ALIGN_MAX_CHUNK_SECONDS_CAP))
 
 # How many transcription requests are being served right now. Reported on the
 # livestack readiness descriptor as `load.in_flight` so a client picking between
@@ -263,6 +271,10 @@ class AsrProtocolSession:
         self.raw_signal_bytes = 0
         self.raw_signal_bytes_at_last_partial = 0
         self.native_stream_state = None
+        # Next contiguous chunk seq (exclusive count) already handed to decode.
+        # Lives on the session (not the socket) so a reconnect decodes acked
+        # chunks that had not yet been decoded without re-feeding earlier ones.
+        self.decoded_seq = 0
         # The connection's CoverageLedger. Kept here so a resumed connection
         # continues it: a fresh ledger on resume could only claim the bytes the
         # NEW socket carried, so every final after a mid-dictation reconnect
@@ -770,7 +782,24 @@ def native_streaming_available() -> bool:
 def init_native_stream(context: str):
     with _transcribe_lock:
         session = get_session()
-    return session.init_stream(context)
+        return session.init_stream(context)
+
+
+def _init_native_stream_sync(context: str):
+    if not native_streaming_available():
+        return None
+    return init_native_stream(context)
+
+
+async def init_native_stream_async(context: str):
+    """Run native availability check + init off the ASGI event loop thread.
+
+    Both acquire `_transcribe_lock` synchronously, which would freeze every
+    socket on the worker if called directly from a coroutine while align holds
+    the lock. The decoder cursor holds incoming audio meanwhile.
+    """
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(None, _init_native_stream_sync, context)
 
 
 async def feed_native_stream(state, pcm_data: bytes) -> str:
@@ -1199,12 +1228,14 @@ def align_local_path(path: Path, language: Optional[str], max_chunk_seconds: int
     _transcribe_lock per chunk on a worker thread so interactive ASR work can
     interleave between chunks. Shared by /v1/align and /v1/align/manifest."""
     parts = []
+    max_chunk_seconds = _cap_align_chunk_seconds(max_chunk_seconds)
     for item in polyasr_align.load_audio_chunks(path, max_chunk_seconds):
         parts.append(_align_one_chunk(item, language, max_chunk_seconds))
     return _merge_align_parts(parts, language)
 
 
 async def _align_path_async(path: Path, language: Optional[str], max_chunk_seconds: int) -> dict:
+    max_chunk_seconds = _cap_align_chunk_seconds(max_chunk_seconds)
     async def run_one(item):
         return await asyncio.to_thread(_align_one_chunk, item, language, max_chunk_seconds)
 
@@ -1295,7 +1326,7 @@ async def _align_manifest_async(items: list[dict], language: Optional[str],
 async def align(
     file: UploadFile = File(...),
     language: Optional[str] = Form(None),
-    max_chunk_seconds: int = Form(30),
+    max_chunk_seconds: int = Form(15),
     model: Optional[str] = Form(None),
 ):
     """Forced alignment (multipart upload, for the non-co-located case): returns
@@ -1401,7 +1432,7 @@ async def align_manifest(payload: dict = Body(...)):
     if not isinstance(manifest, list) or not manifest:
         raise HTTPException(status_code=400, detail="manifest must be a non-empty array")
     language = payload.get("language")
-    max_chunk_seconds = int(payload.get("max_chunk_seconds", 30))
+    max_chunk_seconds = _cap_align_chunk_seconds(payload.get("max_chunk_seconds", 15))
 
     items: list[dict] = []
     for idx, entry in enumerate(manifest):
@@ -1676,7 +1707,6 @@ async def _ws_transcribe_impl(ws: WebSocket):
     ledger = CoverageLedger()
     # Late frames collected during the stop-time audio wait, for the native
     # decoder — which reads what it is handed, not the staging buffer.
-    native_pending_feed = bytearray()
     reference_embedding = None
     last_partial_time = time.monotonic()
     last_partial_text = ""
@@ -1685,6 +1715,11 @@ async def _ws_transcribe_impl(ws: WebSocket):
     last_signal_time = time.monotonic()
     native_stream_state = None
     partial_task = None
+    decoder_task = None
+    native_init_task = None
+    decoder_stopping = False
+    decoder_wakeup = asyncio.Event()
+    decoder_error = None
     # The last incremental partial's decode: (stable_bytes, audio, text). When
     # stop's tail is byte-identical, that decode IS the tail decode.
     partial_decode = None
@@ -1777,6 +1812,7 @@ async def _ws_transcribe_impl(ws: WebSocket):
             "protocol": ASR_PROTOCOL_VERSION,
             "sessionId": protocol_session.session_id,
             "ackSeq": protocol_session.highest_contiguous_seq,
+            "decodedSeq": protocol_session.decoded_seq - 1,
         })
 
     def received_frontier() -> int:
@@ -1888,11 +1924,7 @@ async def _ws_transcribe_impl(ws: WebSocket):
             seq, audio_bytes = decoded
             if protocol_session.accept(seq, audio_bytes):
                 raw_audio.extend(audio_bytes)
-                staging.extend(audio_bytes)
-                # The native decoder is fed explicitly, not from `staging`;
-                # hold this for the seal so late frames are not merely stored.
-                if using_native_stream():
-                    native_pending_feed.extend(audio_bytes)
+                decoder_wakeup.set()
             await send_protocol_ack()
         return True
 
@@ -2238,21 +2270,139 @@ async def _ws_transcribe_impl(ws: WebSocket):
             run_partial(buf, signal_snapshot, prefix_bytes, prefix_text))
         partial_task.add_done_callback(observe_partial_task)
 
-    try:
-        while True:
+    async def ensure_native_ready() -> None:
+        nonlocal native_stream_state, native_init_task
+        task = native_init_task
+        if native_stream_state is None and task is not None:
             try:
-                data = await asyncio.wait_for(ws.receive(), timeout=0.1)
-            except asyncio.TimeoutError:
+                state = await asyncio.shield(task)
+            except Exception:
+                log.exception("Native stream init failed")
+                state = None
+            if native_init_task is task:
+                native_init_task = None
+            if state is not None and native_stream_state is None:
+                native_stream_state = state
+                sync_protocol_session()
+                slog.event("native_stream_started", {
+                    "chunk_sec": _asr_settings()[_asr_settings()["backend"]]["chunk_seconds"],
+                    "backend": _asr_settings()["backend"],
+                })
+
+    async def decoder_loop() -> None:
+        nonlocal raw_signal_bytes, last_signal_time
+        batch_max_bytes = int(BYTES_PER_SEC * 0.64)
+        while not decoder_stopping:
+            sess = protocol_session
+            if sess is None or sess.decoded_seq not in sess.chunks:
+                decoder_wakeup.clear()
                 if not using_native_stream():
                     events = _process_staged_audio(staging, prev_window, gate_state)
                     await apply_events(events)
                     await maybe_send_partial()
                     await maybe_commit_stable_prefix()
+                if decoder_stopping:
+                    break
+                sess = protocol_session
+                if sess is not None and sess.decoded_seq in sess.chunks:
+                    continue
+                try:
+                    await asyncio.wait_for(decoder_wakeup.wait(), timeout=0.1)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+
+            if native_stream_state is None and native_init_task is not None:
+                await ensure_native_ready()
+
+            start_seq = sess.decoded_seq
+            seqs = []
+            batch = bytearray()
+            s = start_seq
+            while s in sess.chunks and (
+                not seqs or len(batch) + len(sess.chunks[s]) <= batch_max_bytes
+            ):
+                part = sess.chunks[s]
+                batch.extend(part)
+                seqs.append(s)
+                s += 1
+
+            if using_native_stream():
+                await feed_native_partial(bytes(batch))
+            else:
+                for seq_i in seqs:
+                    b = sess.chunks[seq_i]
+                    if pcm_has_signal(b):
+                        raw_partial_audio.extend(b)
+                        raw_signal_bytes += len(b)
+                        last_signal_time = time.monotonic()
+                staging.extend(batch)
+                events = _process_staged_audio(staging, prev_window, gate_state)
+                await apply_events(events)
+                await maybe_send_partial()
+                await maybe_commit_stable_prefix()
+
+            sess.decoded_seq = seqs[-1] + 1
+            sess.updated = time.monotonic()
+            sync_protocol_session()
+
+    async def run_decoder_guarded() -> None:
+        nonlocal decoder_error
+        try:
+            await decoder_loop()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.exception("Decoder task failed")
+            decoder_error = exc
+
+    async def drain_decoder(timeout: float = 15.0) -> bool:
+        await ensure_native_ready()
+        deadline = time.monotonic() + timeout
+        while True:
+            if decoder_error is not None:
+                raise decoder_error
+            sess = protocol_session
+            if sess is None or sess.decoded_seq > sess.highest_contiguous_seq:
+                return True
+            if time.monotonic() >= deadline:
+                slog.event("decoder_drain_timeout", {
+                    "decoded_seq": sess.decoded_seq,
+                    "ack_seq": sess.highest_contiguous_seq,
+                })
+                return False
+            decoder_wakeup.set()
+            await asyncio.sleep(0.02)
+
+    async def stop_decoder(grace: float = 4.0) -> None:
+        nonlocal decoder_stopping, native_init_task
+        decoder_stopping = True
+        decoder_wakeup.set()
+        task = decoder_task
+        if task is not None and not task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=grace)
+            except asyncio.TimeoutError:
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        if native_init_task is not None and not native_init_task.done():
+            native_init_task.cancel()
+        sync_protocol_session()
+
+    try:
+        while True:
+            if decoder_error is not None:
+                raise decoder_error
+            try:
+                data = await asyncio.wait_for(ws.receive(), timeout=0.1)
+            except asyncio.TimeoutError:
                 continue
             except RuntimeError as e:
                 if "disconnect message" in str(e):
                     raise WebSocketDisconnect
                 raise
+            if data.get("type") == "websocket.disconnect":
+                raise WebSocketDisconnect
 
             if "bytes" in data:
                 if protocol_session is None:
@@ -2286,19 +2436,7 @@ async def _ws_transcribe_impl(ws: WebSocket):
                 # pause mid-session can't trigger an idle-evict.
                 manager.touch()
                 raw_audio.extend(audio_bytes)
-                if pcm_has_signal(audio_bytes):
-                    raw_partial_audio.extend(audio_bytes)
-                    raw_signal_bytes += len(audio_bytes)
-                    last_signal_time = time.monotonic()
-                staging.extend(audio_bytes)
-                events = _process_staged_audio(staging, prev_window, gate_state)
-                await apply_events(events)
-                sync_protocol_session()
-                if using_native_stream():
-                    await feed_native_partial(audio_bytes)
-                else:
-                    await maybe_send_partial()
-                    await maybe_commit_stable_prefix()
+                decoder_wakeup.set()
             elif "text" in data:
                 msg = json.loads(data["text"])
                 msg_type = msg.get("type")
@@ -2360,13 +2498,12 @@ async def _ws_transcribe_impl(ws: WebSocket):
                             "error": "session backend is no longer active",
                         })
                         break
-                    if native_streaming_available() and native_stream_state is None:
-                        native_stream_state = init_native_stream(asr_context)
-                        sync_protocol_session()
-                        slog.event("native_stream_started", {
-                            "chunk_sec": _asr_settings()[_asr_settings()["backend"]]["chunk_seconds"],
-                            "backend": _asr_settings()["backend"],
-                        })
+                    if native_init_task is not None and not native_init_task.done():
+                        native_init_task.cancel()
+                    native_init_task = None
+                    if native_stream_state is None:
+                        native_init_task = asyncio.create_task(
+                            init_native_stream_async(asr_context))
                     slog.event("protocol_started", {
                         "session_id": protocol_session_id,
                         "resume": msg_type == "resume",
@@ -2382,6 +2519,8 @@ async def _ws_transcribe_impl(ws: WebSocket):
                     if control_protocol >= 2:
                         started_payload["control"] = control_protocol
                     await send_json(started_payload)
+                    if decoder_task is None:
+                        decoder_task = asyncio.create_task(run_decoder_guarded())
                     continue
                 if msg_type == "stop":
                     if protocol_session is None:
@@ -2489,27 +2628,25 @@ async def _ws_transcribe_impl(ws: WebSocket):
                         })
                         break
                     audio_complete = await await_audio_coverage(final_captured_seq)
+                    # Decode every accepted contiguous frame BEFORE sealing so
+                    # the final covers the audio acks already told the client we
+                    # had. If decode itself stalls past the budget, report an
+                    # uncovered final rather than a guessed or hung one.
+                    drained_ok = await drain_decoder()
+                    await stop_decoder()
+                    audio_complete = audio_complete and drained_ok
                     if using_native_stream():
-                        # The native decoder already recognizes incrementally,
-                        # so its stop only seals the stream — it is the cheap
-                        # path and stays as it was, minus the coverage claim.
-                        # Audio that arrived during the stop-time wait was
-                        # appended to the buffers but never handed to the native
-                        # decoder; feed it before sealing, or the transcript is
-                        # missing the very tail the wait existed to collect.
                         if getattr(native_stream_state, "finished", False):
                             # Re-finalizing (stop_refinalize_uncovered): a sealed
                             # stream cannot take the late audio, so decode what
                             # this session holds on a fresh one. One local decode
                             # instead of the client re-uploading everything.
-                            native_stream_state = init_native_stream(asr_context)
-                            native_pending_feed.clear()
-                            slog.event("native_stream_redecode", {
-                                "audio_sec": len(raw_audio) / BYTES_PER_SEC})
-                            await feed_native_partial(bytes(raw_audio))
-                        if native_pending_feed:
-                            await feed_native_partial(bytes(native_pending_feed))
-                            native_pending_feed.clear()
+                            fresh_state = await init_native_stream_async(asr_context)
+                            if fresh_state is not None:
+                                native_stream_state = fresh_state
+                                slog.event("native_stream_redecode", {
+                                    "audio_sec": len(raw_audio) / BYTES_PER_SEC})
+                                await feed_native_partial(bytes(raw_audio))
                         final_text = await finish_native_stream(native_stream_state)
                         # The native decoder consumes every chunk it is fed, so
                         # what it read IS what arrived.
@@ -2664,8 +2801,13 @@ async def _ws_transcribe_impl(ws: WebSocket):
         except Exception:
             pass
     finally:
+        closing = True
         try:
-            closing = True
+            await drain_decoder(timeout=5.0)
+        except Exception:
+            pass
+        await stop_decoder()
+        try:
             await loop.run_in_executor(None, slog.close)
         except Exception:
             log.exception("Session logger close failed")
