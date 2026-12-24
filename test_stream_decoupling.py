@@ -465,3 +465,76 @@ async def _cancel_batch_scenario():
 @pytest.mark.skipif(not hasattr(server, "_gpu_executor"), reason="MLX batch helper specific")
 def test_cancelled_queued_batch_does_not_leak_gpu_lock():
     asyncio.run(_cancel_batch_scenario())
+
+
+def test_ack_lead_is_bounded_by_decode_and_drain_partials_are_emitted(monkeypatch):
+    decoded = []
+    native_state = object()
+
+    monkeypatch.setattr(server, "native_streaming_available", lambda: True, raising=False)
+    monkeypatch.setattr(server, "init_native_stream", lambda ctx: native_state, raising=False)
+
+    async def slow_feed(state, pcm_data):
+        await asyncio.sleep(0.25)
+        decoded.append(pcm_data)
+        return f"word{len(decoded)}"
+
+    monkeypatch.setattr(server, "feed_native_stream", slow_feed, raising=False)
+
+    async def fake_finish(state):
+        return "final text"
+
+    monkeypatch.setattr(server, "finish_native_stream", fake_finish, raising=False)
+    monkeypatch.setattr(server, "ACK_DECODE_LEAD_SEC", 1.0, raising=False)
+
+    payload = speech(CHUNK_BYTES)
+
+    async def scenario(uri):
+        async with websockets.connect(uri) as ws:
+            await ws.send(json.dumps({
+                "type": "start", "protocol": server.ASR_PROTOCOL_VERSION,
+                "sessionId": "ack-lead-test", "control": 2,
+            }))
+            while True:
+                m = json.loads(await asyncio.wait_for(ws.recv(), timeout=3))
+                if m.get("type") in ("started", "resumed"):
+                    break
+
+            # 60 chunks = 6s audio; decode is slow, ack lead window is 1s (~10 chunks).
+            for i in range(60):
+                await ws.send(audio_frame(i, payload))
+
+            max_ack_early = -1
+            t_end = time.monotonic() + 0.6
+            partials_before_final = []
+            final_msg = None
+            while time.monotonic() < t_end:
+                try:
+                    m = json.loads(await asyncio.wait_for(
+                        ws.recv(), timeout=max(0.01, t_end - time.monotonic())))
+                except asyncio.TimeoutError:
+                    break
+                if m.get("type") == "ack":
+                    max_ack_early = max(max_ack_early, m.get("ackSeq", -1))
+            assert max_ack_early < 50, (
+                f"acks ran unbounded ahead of slow decode (early max ackSeq={max_ack_early})"
+            )
+
+            await ws.send(json.dumps({
+                "type": "stop", "protocol": server.ASR_PROTOCOL_VERSION,
+                "sessionId": "ack-lead-test", "stopId": "st-lead", "finalCapturedSeq": 60,
+            }))
+            end = time.monotonic() + 25
+            while time.monotonic() < end and final_msg is None:
+                m = json.loads(await asyncio.wait_for(
+                    ws.recv(), timeout=max(0.05, end - time.monotonic())))
+                if m.get("type") == "partial":
+                    partials_before_final.append(m.get("partial"))
+                elif m.get("type") == "final":
+                    final_msg = m
+
+            assert final_msg is not None and final_msg.get("recognizedThroughSeq") == 60, final_msg
+            assert partials_before_final, "native partials decoded during stop drain were suppressed"
+
+    with UvicornInstance() as uri:
+        asyncio.run(scenario(uri))

@@ -133,6 +133,10 @@ ALIGN_MAX_CHUNK_SECONDS_CAP = max(1, int(_env("ALIGN_MAX_CHUNK_SECONDS_CAP", "15
 def _cap_align_chunk_seconds(value) -> int:
     return max(1, min(int(value), ALIGN_MAX_CHUNK_SECONDS_CAP))
 
+# Maximum audio bytes an `ack` may run ahead of decode. When GPU decode lags,
+# `ackSeq` trails it so client backlog failover measures real decode lag.
+ACK_DECODE_LEAD_SEC = float(_env('ACK_DECODE_LEAD_SEC', '2.0'))
+
 # How many transcription requests are being served right now. Reported on the
 # livestack readiness descriptor as `load.in_flight` so a client picking between
 # engines can tell a busy one from an idle one BEFORE latency says so — latency
@@ -1724,6 +1728,9 @@ async def _ws_transcribe_impl(ws: WebSocket):
     # stop's tail is byte-identical, that decode IS the tail decode.
     partial_decode = None
     closing = False
+    final_emitted = False
+    socket_gone = False
+    last_sent_ack_seq = -1
     loop = asyncio.get_event_loop()
     slog = SessionLogger("ws")
     protocol_session: Optional[AsrProtocolSession] = None
@@ -1746,8 +1753,10 @@ async def _ws_transcribe_impl(ws: WebSocket):
     asr_context = ""
 
     async def send_json(payload: dict) -> None:
-        nonlocal evidence_first_partial
+        nonlocal evidence_first_partial, final_emitted, socket_gone
         message_type = payload.get("type")
+        if message_type in ("final", "stopExpired"):
+            final_emitted = True
         if message_type == "partial" and payload.get("text") and not evidence_first_partial:
             _asr_evidence.observe("first_partial_ms", (time.monotonic() - evidence_started) * 1000)
             evidence_first_partial = True
@@ -1757,7 +1766,12 @@ async def _ws_transcribe_impl(ws: WebSocket):
         elif message_type == "error":
             _asr_evidence.observe("failure", 1)
         async with send_lock:
-            await ws.send_json(payload)
+            try:
+                await ws.send_json(payload)
+            except (RuntimeError, WebSocketDisconnect) as exc:
+                # Transport closed underneath a background drain/emit: never let
+                # socket teardown errors abort decode cursor or finalization.
+                socket_gone = True
 
     def sync_protocol_session() -> None:
         if protocol_session is None:
@@ -1804,16 +1818,48 @@ async def _ws_transcribe_impl(ws: WebSocket):
         stable_text = sess.stable_text
         stable_bytes = sess.stable_bytes
 
-    async def send_protocol_ack() -> None:
+    def ack_frontier_seq() -> int:
+        """Highest contiguous seq this socket may ack without getting too far ahead
+        of what decode has actually consumed (bounded by ACK_DECODE_LEAD_SEC)."""
         if protocol_session is None:
+            return -1
+        hi = protocol_session.highest_contiguous_seq
+        if hi < 0:
+            return -1
+        lo = max(-1, min(last_sent_ack_seq, hi))
+        dec_seq = protocol_session.decoded_seq
+        lead_bytes = max(3200, int(BYTES_PER_SEC * 2 * ACK_DECODE_LEAD_SEC))
+        target = max(dec_seq - 1, lo)
+        if dec_seq <= hi:
+            acc = 0
+            s = dec_seq
+            while s <= hi:
+                b = protocol_session.chunks.get(s)
+                if b is None:
+                    break
+                if acc > 0 and acc + len(b) > lead_bytes:
+                    break
+                acc += len(b)
+                if s > target:
+                    target = s
+                s += 1
+        return min(hi, max(lo, target))
+
+    async def send_protocol_ack() -> None:
+        nonlocal last_sent_ack_seq
+        if protocol_session is None:
+            return
+        seq = ack_frontier_seq()
+        if seq <= last_sent_ack_seq:
             return
         await send_json({
             "type": "ack",
             "protocol": ASR_PROTOCOL_VERSION,
             "sessionId": protocol_session.session_id,
-            "ackSeq": protocol_session.highest_contiguous_seq,
+            "ackSeq": seq,
             "decodedSeq": protocol_session.decoded_seq - 1,
         })
+        last_sent_ack_seq = seq
 
     def received_frontier() -> int:
         """Everything that ARRIVED, in the client's units.
@@ -1930,7 +1976,7 @@ async def _ws_transcribe_impl(ws: WebSocket):
 
     async def emit_partial(text: str, audio_sec: Optional[float] = None) -> None:
         nonlocal last_partial_text
-        if closing or not text or text == last_partial_text:
+        if final_emitted or socket_gone or not text or text == last_partial_text:
             return
         delta = None
         if text.startswith(last_partial_text):
@@ -2345,6 +2391,7 @@ async def _ws_transcribe_impl(ws: WebSocket):
             sess.decoded_seq = seqs[-1] + 1
             sess.updated = time.monotonic()
             sync_protocol_session()
+            await send_protocol_ack()
 
     async def run_decoder_guarded() -> None:
         nonlocal decoder_error
@@ -2802,6 +2849,7 @@ async def _ws_transcribe_impl(ws: WebSocket):
             pass
     finally:
         closing = True
+        socket_gone = True
         try:
             await drain_decoder(timeout=5.0)
         except Exception:
