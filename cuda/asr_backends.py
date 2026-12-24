@@ -288,10 +288,33 @@ def _shutdown_vllm(model: Any) -> None:
         shutdown()
 
 
+def _use_encoder_blocks() -> None:
+    """Limit the audio encoder's attention to its 8 s blocks, as vLLM and MLX do.
+    qwen_asr's transformers backend does so only under flash-attention; without
+    it the encoder sees across blocks, which a first-speaker model was not
+    trained on."""
+    import torch
+    from qwen_asr.core.transformers_backend.modeling_qwen3_asr import (
+        Qwen3ASRAudioAttention as Attention)
+    if hasattr(Attention, "_all_to_all_forward"):
+        return
+    Attention._all_to_all_forward = Attention.forward
+
+    def forward(self, hidden_states, cu_seqlens=None, attention_mask=None, **kwargs):
+        edges = cu_seqlens.to(hidden_states.device).long()
+        block = torch.repeat_interleave(
+            torch.arange(len(edges) - 1, device=edges.device), edges[1:] - edges[:-1])
+        return Attention._all_to_all_forward(
+            self, hidden_states, cu_seqlens=cu_seqlens,
+            attention_mask=(block[:, None] == block[None])[None, None], **kwargs)
+
+    Attention.forward = forward
+
+
 def load_backend(settings: dict, *, device: str, dtype: str, model_path: str = ""):
     """`model_path`: a local model to load in place of the pinned one (first-speaker mode)."""
     selected = settings["backend"]
-    wait_marks = bool(model_path)
+    model_path_given = bool(model_path)
     if selected == "qwen":
         from qwen_asr import Qwen3ASRModel
         from huggingface_hub import snapshot_download
@@ -302,13 +325,15 @@ def load_backend(settings: dict, *, device: str, dtype: str, model_path: str = "
             model = Qwen3ASRModel.LLM(model_path, dtype=dtype, max_new_tokens=512)
         else:
             import torch
+            if model_path_given:
+                _use_encoder_blocks()
             torch_dtype = {"bfloat16": torch.bfloat16,
                            "float16": torch.float16}.get(dtype, torch.bfloat16)
             model = Qwen3ASRModel.from_pretrained(
                 model_path, dtype=torch_dtype, device_map=device,
                 max_new_tokens=512,
             )
-        return QwenBackend(model, cfg["native_streaming"], cfg["chunk_seconds"], wait_marks=wait_marks)
+        return QwenBackend(model, cfg["native_streaming"], cfg["chunk_seconds"], wait_marks=model_path_given)
 
     from huggingface_hub import snapshot_download
     from r2t2 import R2T2ASRModel
