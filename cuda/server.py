@@ -1143,64 +1143,78 @@ async def _transcribe_impl(file, model, language, context, response_format):
 # ---------------------------------------------------------------------------
 # Forced-alignment endpoint (port of unchain scripts/python/qwen3_asr.py)
 # ---------------------------------------------------------------------------
+def _align_one_chunk(item, language: Optional[str], max_chunk_seconds: int) -> dict:
+    """Align one chunk on a worker thread under _transcribe_lock (align ensured
+    per chunk), returning {text, segs, language} before cross-chunk merge."""
+    chunk_idx, offset, chunk_path = item
+    norm = polyasr_align.normalize_language(language)
+    log.info("align chunk %d: offset=%.1fs file=%s",
+             chunk_idx, offset, chunk_path.name)
+    with _transcribe_lock, manager.run_scope("align") as model:
+        kwargs = {"audio": str(chunk_path), "return_time_stamps": True}
+        if norm:
+            kwargs["language"] = norm
+        results = model.transcribe(**kwargs)
+        if not results:
+            return {"text": "", "segs": [], "language": None}
+        r = results[0]
+        chunk_text = r.text or ""
+        if _asr_settings()["backend"] == "r2t2":
+            chunk_text = chunk_text.split("|", 1)[0]
+        chunk_lang = getattr(r, "language", None) or language or "auto"
+
+        char_timings: list[dict] = []
+        for ts in (r.time_stamps or []):
+            t_text = getattr(ts, "text", None)
+            if t_text is None:
+                t_text = ts.get("text", "")  # type: ignore[union-attr]
+            t_start = getattr(ts, "start_time", None)
+            if t_start is None:
+                t_start = ts.get("start_time", 0.0)  # type: ignore[union-attr]
+            t_end = getattr(ts, "end_time", None)
+            if t_end is None:
+                t_end = ts.get("end_time", t_start)  # type: ignore[union-attr]
+            char_timings.append({
+                "text": t_text,
+                "start": float(t_start) + offset,
+                "end": float(t_end) + offset,
+            })
+
+        segs = polyasr_align.group_chars_into_sentences(char_timings, chunk_text)
+        return {"text": chunk_text, "segs": segs, "language": chunk_lang}
+
+
+def _merge_align_parts(parts: list[dict], language: Optional[str]) -> dict:
+    detected_language = next((p["language"] for p in parts if p.get("language")), None)
+    return {
+        "text": "".join(p["text"] for p in parts),
+        "language": detected_language or language or "auto",
+        "segments": [s for p in parts for s in p["segs"]],
+    }
+
+
 def align_local_path(path: Path, language: Optional[str], max_chunk_seconds: int) -> dict:
     """Align one local audio file (chunked ≤ max_chunk_seconds) and return
-    {text, language, segments} (NO 'model' key — callers add it). Runs on a
-    worker thread while holding _transcribe_lock (load + per-chunk transcribe
-    serialized). Shared by /v1/align and /v1/align/manifest."""
-    audio_path = path
-    merged_text_parts: list[str] = []
-    merged_segments: list[dict] = []
-    detected_language: Optional[str] = None
-    norm = polyasr_align.normalize_language(language)
+    {text, language, segments} (NO 'model' key — callers add it). Locks
+    _transcribe_lock per chunk on a worker thread so interactive ASR work can
+    interleave between chunks. Shared by /v1/align and /v1/align/manifest."""
+    parts = []
+    for item in polyasr_align.load_audio_chunks(path, max_chunk_seconds):
+        parts.append(_align_one_chunk(item, language, max_chunk_seconds))
+    return _merge_align_parts(parts, language)
 
-    with _transcribe_lock, manager.run_scope("align") as model:
-        for chunk_idx, offset, chunk_path in polyasr_align.load_audio_chunks(
-            audio_path, max_chunk_seconds
-        ):
-            log.info("align chunk %d: offset=%.1fs file=%s",
-                     chunk_idx, offset, chunk_path.name)
-            kwargs = {"audio": str(chunk_path), "return_time_stamps": True}
-            if norm:
-                kwargs["language"] = norm
-            results = model.transcribe(**kwargs)
-            if not results:
-                continue
-            r = results[0]
-            chunk_text = r.text or ""
-            if _asr_settings()["backend"] == "r2t2":
-                chunk_text = chunk_text.split("|", 1)[0]
-            if not detected_language:
-                detected_language = getattr(r, "language", None) or language or "auto"
-            merged_text_parts.append(chunk_text)
 
-            char_timings: list[dict] = []
-            for ts in (r.time_stamps or []):
-                t_text = getattr(ts, "text", None)
-                if t_text is None:
-                    t_text = ts.get("text", "")  # type: ignore[union-attr]
-                t_start = getattr(ts, "start_time", None)
-                if t_start is None:
-                    t_start = ts.get("start_time", 0.0)  # type: ignore[union-attr]
-                t_end = getattr(ts, "end_time", None)
-                if t_end is None:
-                    t_end = ts.get("end_time", t_start)  # type: ignore[union-attr]
-                char_timings.append({
-                    "text": t_text,
-                    "start": float(t_start) + offset,
-                    "end": float(t_end) + offset,
-                })
+async def _align_path_async(path: Path, language: Optional[str], max_chunk_seconds: int) -> dict:
+    async def run_one(item):
+        return await asyncio.to_thread(_align_one_chunk, item, language, max_chunk_seconds)
 
-            merged_segments.extend(
-                polyasr_align.group_chars_into_sentences(char_timings, chunk_text)
-            )
-        # The model stays resident; idle-evict reclaims it later.
+    parts = await polyasr_align.run_interleaved_lazy(
+        polyasr_align.load_audio_chunks(path, max_chunk_seconds), run_one
+    )
+    return _merge_align_parts(parts, language)
 
-    return {
-        "text": "".join(merged_text_parts),
-        "language": detected_language or language or "auto",
-        "segments": merged_segments,
-    }
+
+_align_serial_lock = asyncio.Lock()
 
 
 def _align_asr_model_id() -> str:
@@ -1233,22 +1247,12 @@ def _offset_segments(segments: list[dict], offset: float) -> list[dict]:
     return shifted
 
 
-def _align_manifest(items: list[dict], language: Optional[str],
-                    max_chunk_seconds: int) -> dict:
-    """Align each manifest entry's local audio, offset its timings by the
-    entry's `offset`, and concatenate text + segments across entries in order.
-    Returns one combined {text, language, segments}. Runs on a worker thread."""
+def _merge_manifest_ones(ones: list, language: Optional[str], max_items: list) -> dict:
     merged_text_parts: list[str] = []
     merged_segments: list[dict] = []
     detected_language: Optional[str] = None
-    for idx, item in enumerate(items):
+    for one, item in zip(ones, max_items):
         offset = float(item.get("offset", 0.0))
-        try:
-            one = align_local_path(item["_path"], language, max_chunk_seconds)
-        except Exception as e:
-            entry_id = item.get("id", idx)
-            raise RuntimeError(f"align failed for manifest entry {entry_id} "
-                               f"({item['_path']}): {e}") from e
         if not detected_language:
             detected_language = one.get("language")
         merged_text_parts.append(one["text"])
@@ -1258,6 +1262,33 @@ def _align_manifest(items: list[dict], language: Optional[str],
         "language": detected_language or language or "auto",
         "segments": merged_segments,
     }
+
+
+def _align_manifest(items: list[dict], language: Optional[str],
+                    max_chunk_seconds: int) -> dict:
+    """Sync manifest align (per-chunk lock inside align_local_path)."""
+    ones = []
+    for idx, item in enumerate(items):
+        try:
+            ones.append(align_local_path(item["_path"], language, max_chunk_seconds))
+        except Exception as e:
+            entry_id = item.get("id", idx)
+            raise RuntimeError(f"align failed for manifest entry {entry_id} "
+                               f"({item['_path']}): {e}") from e
+    return _merge_manifest_ones(ones, language, items)
+
+
+async def _align_manifest_async(items: list[dict], language: Optional[str],
+                                max_chunk_seconds: int) -> dict:
+    ones = []
+    for idx, item in enumerate(items):
+        try:
+            ones.append(await _align_path_async(item["_path"], language, max_chunk_seconds))
+        except Exception as e:
+            entry_id = item.get("id", idx)
+            raise RuntimeError(f"align failed for manifest entry {entry_id} "
+                               f"({item['_path']}): {e}") from e
+    return _merge_manifest_ones(ones, language, items)
 
 
 @app.post("/v1/align")
@@ -1280,9 +1311,10 @@ async def align(
         tmp.close()
         loop = asyncio.get_event_loop()
         t0 = time.monotonic()
-        result = await loop.run_in_executor(
-            None, align_local_path, Path(tmp.name), language, int(max_chunk_seconds)
-        )
+        async with _align_serial_lock:
+            result = await _align_path_async(
+                Path(tmp.name), language, int(max_chunk_seconds)
+            )
         result["model"] = _align_model_label()
         log.info("Aligned in %.2fs: %d segments, %d chars",
                  time.monotonic() - t0, len(result["segments"]), len(result["text"]))
@@ -1386,9 +1418,10 @@ async def align_manifest(payload: dict = Body(...)):
     loop = asyncio.get_event_loop()
     t0 = time.monotonic()
     try:
-        result = await loop.run_in_executor(
-            None, _align_manifest, items, language, max_chunk_seconds
-        )
+        async with _align_serial_lock:
+            result = await _align_manifest_async(
+                items, language, max_chunk_seconds
+            )
     except Exception as e:
         log.exception("Manifest alignment failed")
         raise pub.PublicError("internal", detail=repr(e))
