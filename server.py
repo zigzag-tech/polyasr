@@ -130,7 +130,7 @@ def _cap_align_chunk_seconds(value) -> int:
 ACK_DECODE_LEAD_SEC = float(_env('ACK_DECODE_LEAD_SEC', '2.0'))
 # Max audio seconds per non-streaming model call at stop. Qwen returns '' (empty
 # decode, no error) on a >30s single numpy blob.
-STOP_DECODE_MAX_CHUNK_SEC = float(_env('STOP_DECODE_MAX_CHUNK_SEC', '25.0'))
+STOP_DECODE_MAX_CHUNK_SEC = float(_env('STOP_DECODE_MAX_CHUNK_SEC', '15.0'))
 
 # Single dedicated GPU worker thread. MLX's Metal stream is THREAD-LOCAL: the
 # stream is created on whichever thread first evaluates a graph, and any later
