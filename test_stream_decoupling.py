@@ -538,3 +538,56 @@ def test_ack_lead_is_bounded_by_decode_and_drain_partials_are_emitted(monkeypatc
 
     with UvicornInstance() as uri:
         asyncio.run(scenario(uri))
+
+
+def test_synthetic_stop_decodes_long_tail_in_bounded_chunks_not_one_blob(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    seen_secs = []
+    monkeypatch.setattr(server, "native_streaming_available", lambda: False, raising=False)
+    monkeypatch.setattr(server, "ASR_PARTIALS_ENABLED", False)
+
+    async def model_like_decode(audio_buffer, context=""):
+        sec = len(audio_buffer) / BYTES_PER_SEC
+        seen_secs.append(sec)
+        if sec <= 0:
+            return ""
+        # Qwen non-streaming behaviour observed on zz-joe: a single 60 s blob
+        # decodes to immediate EOS ('') without raising.
+        if sec > 30.0:
+            return ""
+        return "seg-text"
+
+    monkeypatch.setattr(server, "_transcribe_buffer", model_like_decode)
+    monkeypatch.setattr(server, "compute_embedding", lambda *a, **k: None)
+    monkeypatch.setattr(server, "vad_speech_prob", lambda pcm: 1.0)
+    monkeypatch.setattr(server, "STOP_DECODE_MAX_CHUNK_SEC", 25.0, raising=False)
+
+    payload = speech(CHUNK_BYTES)
+    with TestClient(server.app) as client:
+        with client.websocket_connect("/ws/transcribe") as ws:
+            ws.send_text(json.dumps({
+                "type": "start", "protocol": server.ASR_PROTOCOL_VERSION,
+                "sessionId": "long-stop-60s", "control": 2,
+            }))
+            while True:
+                m = json.loads(ws.receive_text())
+                if m.get("type") in ("started", "resumed"):
+                    break
+            for i in range(600):  # 60 seconds of speech with no VAD boundary
+                ws.send_bytes(audio_frame(i, payload))
+            ws.send_text(json.dumps({
+                "type": "stop", "protocol": server.ASR_PROTOCOL_VERSION,
+                "sessionId": "long-stop-60s", "stopId": "st-long", "finalCapturedSeq": 600,
+            }))
+            final = None
+            for _ in range(1500):
+                m = json.loads(ws.receive_text())
+                if m.get("type") == "final":
+                    final = m
+                    break
+
+    assert final is not None
+    assert max(seen_secs) <= 30.0, f"unbounded decode blob handed to model: {max(seen_secs)}s"
+    assert final.get("text"), f"long utterance stop returned empty text: {final}"
+    assert final.get("recognizedThroughSeq") == 600, final

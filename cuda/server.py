@@ -136,6 +136,9 @@ def _cap_align_chunk_seconds(value) -> int:
 # Maximum audio bytes an `ack` may run ahead of decode. When GPU decode lags,
 # `ackSeq` trails it so client backlog failover measures real decode lag.
 ACK_DECODE_LEAD_SEC = float(_env('ACK_DECODE_LEAD_SEC', '2.0'))
+# Max audio seconds per non-streaming model call at stop. Qwen returns '' (empty
+# decode, no error) on a >30s single numpy blob.
+STOP_DECODE_MAX_CHUNK_SEC = float(_env('STOP_DECODE_MAX_CHUNK_SEC', '25.0'))
 
 # How many transcription requests are being served right now. Reported on the
 # livestack readiness descriptor as `load.in_flight` so a client picking between
@@ -2263,7 +2266,7 @@ async def _ws_transcribe_impl(ws: WebSocket):
             tail_text = partial_decode[2]
         elif tail:
             tail_text = (
-                await _transcribe_buffer(bytearray(tail), context=asr_context)
+                await _transcribe_chunked(tail, asr_context)
                 or ""
             ).strip()
         final_text = join_transcript(stable_text, tail_text)
@@ -2279,7 +2282,7 @@ async def _ws_transcribe_impl(ws: WebSocket):
         # `gated_audio` empty while `raw_audio` holds the whole utterance.
         if len(raw_audio) >= int(BYTES_PER_SEC * 0.3):
             final_text = (
-                await _transcribe_buffer(raw_audio, context=asr_context)
+                await _transcribe_chunked(bytes(raw_audio), asr_context)
                 or ""
             ).strip()
             if final_text:
@@ -2703,7 +2706,7 @@ async def _ws_transcribe_impl(ws: WebSocket):
                         source = "native_stream"
                         if not final_text and len(raw_audio) >= int(BYTES_PER_SEC * 0.3):
                             final_text = (
-                                await _transcribe_buffer(raw_audio, context=asr_context)
+                                await _transcribe_chunked(bytes(raw_audio), asr_context)
                                 or ""
                             ).strip()
                             if final_text:
@@ -2859,6 +2862,29 @@ async def _ws_transcribe_impl(ws: WebSocket):
             await loop.run_in_executor(None, slog.close)
         except Exception:
             log.exception("Session logger close failed")
+
+
+async def _transcribe_chunked(audio_bytes, context: str = "") -> str:
+    """Decode arbitrary-length PCM16 via `_transcribe_buffer` in bounded pieces.
+
+    Non-streaming Qwen3-ASR silently returns '' (immediate EOS, no exception) when
+    handed a single >30 s blob — observed on zz-joe for a 60 s stop tail. Returns
+    "" when any non-silent sub-piece decodes empty so the caller never claims
+    coverage over words the decoder dropped; silent pieces may be empty.
+    """
+    if not audio_bytes:
+        return ""
+    step = int(max(1.0, float(STOP_DECODE_MAX_CHUNK_SEC)) * BYTES_PER_SEC)
+    out = ""
+    for off in range(0, len(audio_bytes), step):
+        piece = bytes(audio_bytes[off:off + step])
+        piece_text = (await _transcribe_buffer(bytearray(piece), context=context) or "").strip()
+        if not piece_text and any(piece):
+            log.warning("stop decode segment empty on non-silent audio (len=%.1fs); refusing false coverage",
+                        len(piece) / BYTES_PER_SEC)
+            return ""
+        out = join_transcript(out, piece_text)
+    return out
 
 
 async def _transcribe_buffer(audio_buffer: bytearray, context: str = "") -> str:
