@@ -20,6 +20,7 @@ Note: words carry only {text, start, end} — no probability field.
 """
 from __future__ import annotations
 
+import asyncio
 import atexit
 import shutil
 import subprocess
@@ -285,4 +286,32 @@ def _group_word_units_into_sentences(units: list[dict], full_text: str) -> list[
                           for u in selected],
             })
         unit_start = unit_end
+    return results
+
+
+def _next_or_none(it):
+    return next(it, None)
+
+
+async def run_interleaved_lazy(gen, run_one) -> list:
+    """Consume a lazy chunk generator one item per turn via `await run_one(item)`,
+    yielding to the event loop after each chunk so queued interactive work runs
+    between align chunks instead of waiting out the whole file.
+
+    `gen` is advanced only after the previous chunk's `run_one` has finished
+    (`load_audio_chunks` deletes the previous chunk's temp dir on advance), and
+    closed on any exit so its `finally` cleanup runs deterministically.
+    """
+    results: list = []
+    try:
+        while True:
+            item = await asyncio.to_thread(_next_or_none, gen)
+            if item is None:
+                break
+            results.append(await run_one(item))
+            await asyncio.sleep(0)
+    finally:
+        close = getattr(gen, "close", None)
+        if close is not None:
+            await asyncio.to_thread(close)
     return results
