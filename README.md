@@ -309,7 +309,8 @@ defined in the server source.
 
 **First-speaker mode** (`POLYASR_FIRST_SPEAKER=1`, MLX server, off by default) is for a unit whose
 model was trained to write only the person who speaks first. The speaker gate above is off: the model
-decides whose words count. A long dictation is still decoded in pieces, and every later piece is decoded
+decides whose words count. Every byte up to the stop is decoded; the VAD only chooses where pieces end
+(in the ordinary mode it also drops what it does not hear as speech, such as a quiet first word). A long dictation is still decoded in pieces, and every later piece is decoded
 behind the first one, whose text is already known (`first_speaker.py`), so the model can tell who the
 speaker is. A piece where only others talk adds nothing. Do not set it for an ordinary model: that one
 would write everybody.

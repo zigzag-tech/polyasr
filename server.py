@@ -1784,7 +1784,7 @@ def _process_staged_audio(staging, prev_window, gate_state):
     Silero VAD. Emits events:
       ('audio', bytes, replayed) — a window containing speech; `replayed` marks
                         the attack buffer, whose bytes are already accounted for
-      ('silence', nbytes)        — a window with no speech
+      ('silence', nbytes, bytes) — a window with no speech
       ('boundary',)    — silence run long enough to mark a chunk boundary
 
     A one-window attack buffer (prev_window) is prepended when speech
@@ -1811,7 +1811,7 @@ def _process_staged_audio(staging, prev_window, gate_state):
             gate_state['silence_run'] = 0
             gate_state['gate_was_open'] = True
         else:
-            events.append(('silence', len(window)))
+            events.append(('silence', len(window), window))
             prev_window.clear()
             prev_window.append(window)
             if gate_state.get('gate_was_open'):
@@ -2133,8 +2133,14 @@ async def ws_transcribe(ws: WebSocket):
         for ev in events:
             if ev[0] == 'silence':
                 ledger.note_silence(ev[1])
+                if FIRST_SPEAKER:
+                    # Every byte up to the button press is decoded. The VAD only
+                    # picks where pieces end: it misses quiet first words.
+                    pending_audio.extend(ev[2])
             elif ev[0] == 'audio':
                 ledger.note_speech(len(ev[1]), replayed=ev[2])
+                if FIRST_SPEAKER and ev[2]:
+                    continue          # the attack window is in already
                 pending_audio.extend(ev[1])
                 partial_audio.extend(ev[1])
             elif ev[0] == 'boundary':

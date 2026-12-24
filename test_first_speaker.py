@@ -68,19 +68,24 @@ def test_later_pieces_are_decoded_behind_the_first_one(monkeypatch):
     assert text == "p1 p2 p3"
 
 
+def test_every_byte_is_decoded_once_even_what_the_vad_calls_silence(monkeypatch):
+    calls, _ = dictate(monkeypatch, True, lambda n, sec, o: f"p{n}")
+    assert sum(sec for sec, _ in calls) == pytest.approx(9 + 9 + 3 + 3, abs=.01)
+
+
 def test_a_piece_where_only_others_talk_is_done_and_adds_nothing(monkeypatch):
     calls, text = dictate(monkeypatch, True, lambda n, sec, o: "mine" if o is None else "" if sec > 5 else "end")
     assert text == "mine end"
-    assert max(sec for sec, _ in calls) < 11, "a silent piece must not be decoded again with the next one"
+    assert max(sec for sec, _ in calls) < 12, "a silent piece must not be decoded again with the next one"
 
 
 def test_a_failed_decode_is_not_taken_for_silence(monkeypatch):
     def decode(n, sec, o):
         if o is None:
             return "mine"
-        return None if 5 < sec < 11 else "rest"
+        return None if 5 < sec < 12 else "rest"
     calls, text = dictate(monkeypatch, True, decode)
-    assert text == "mine rest" and calls[-1][0] > 11
+    assert text == "mine rest" and calls[-1][0] > 12
 
 
 def test_the_normal_server_never_sends_an_opening(monkeypatch):
