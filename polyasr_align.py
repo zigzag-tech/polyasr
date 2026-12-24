@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import threading
+import time
 import shutil
 import subprocess
 import tempfile
@@ -315,3 +317,72 @@ async def run_interleaved_lazy(gen, run_one) -> list:
         if close is not None:
             await asyncio.to_thread(close)
     return results
+
+
+from contextlib import contextmanager
+
+
+class PriorityGpuLock:
+    """Non-reentrant lock for _transcribe_lock: ordinary callers acquire() / `with lock`,
+    batch align uses `with lock.batch_scope():`. Once a batch chunk releases, queued
+    ordinary (interactive ASR) callers always run before the next batch chunk, and no
+    second batch thread can barge in ahead of them.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._held = False
+        self._interactive_waiters = 0
+        self._batch_waiters = 0
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        with self._cond:
+            self._interactive_waiters += 1
+            try:
+                if not blocking and self._held:
+                    return False
+                deadline = None if timeout is None or timeout < 0 else time.monotonic() + timeout
+                while self._held:
+                    if not blocking:
+                        return False
+                    if deadline is None:
+                        self._cond.wait()
+                    else:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return False
+                        self._cond.wait(remaining)
+                self._held = True
+                return True
+            finally:
+                self._interactive_waiters -= 1
+                self._cond.notify_all()
+
+    def release(self) -> None:
+        with self._cond:
+            if not self._held:
+                raise RuntimeError("PriorityGpuLock released while not held")
+            self._held = False
+            self._cond.notify_all()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+    @contextmanager
+    def batch_scope(self):
+        with self._cond:
+            self._batch_waiters += 1
+            try:
+                while self._held or self._interactive_waiters > 0:
+                    self._cond.wait()
+            finally:
+                self._batch_waiters -= 1
+            self._held = True
+        try:
+            yield
+        finally:
+            self.release()

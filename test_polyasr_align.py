@@ -36,6 +36,7 @@ def test_language_codes_are_normalized_for_the_qwen_backend():
 
 
 import asyncio
+import time
 from polyasr_align import run_interleaved_lazy
 
 
@@ -116,3 +117,55 @@ def test_interleaved_lazy_closes_generator_on_error():
     else:
         raise AssertionError("expected ValueError")
     assert closed == [True]
+
+
+def test_priority_gpu_lock_prioritizes_interactive_and_never_overlaps():
+    import threading
+    from polyasr_align import PriorityGpuLock
+
+    lock = PriorityGpuLock()
+    state = {"active": 0, "max_active": 0, "stop": False, "batch_chunks": 0}
+    mutex = threading.Lock()
+    batch_stop = threading.Event()
+
+    def enter_body(dwell):
+        with mutex:
+            state["active"] += 1
+            state["max_active"] = max(state["max_active"], state["active"])
+        time.sleep(dwell)
+        with mutex:
+            state["active"] -= 1
+
+    def batch_worker():
+        while not batch_stop.is_set():
+            with lock.batch_scope():
+                enter_body(0.015)
+                with mutex:
+                    state["batch_chunks"] += 1
+
+    import time
+    threads = [threading.Thread(target=batch_worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    time.sleep(0.05)
+    interactive_waits = []
+    t_start = time.monotonic()
+
+    def interactive():
+        t0 = time.monotonic()
+        with lock:
+            enter_body(0.02)
+        interactive_waits.append(time.monotonic() - t0)
+
+    it = [threading.Thread(target=interactive) for _ in range(8)]
+    for t in it:
+        t.start()
+    for t in it:
+        t.join(timeout=2)
+    assert not any(t.is_alive() for t in it), "interactive waiter starved behind batch threads"
+    batch_stop.set()
+    for t in threads:
+        t.join(timeout=2)
+    assert state["max_active"] == 1, f"mutual exclusion broken: {state}"
+    assert state["batch_chunks"] > 0
+    assert max(interactive_waits) < 0.6, f"interactive waited too long: {interactive_waits}"

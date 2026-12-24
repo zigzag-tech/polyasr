@@ -123,7 +123,7 @@ _voice_encoder = None
 # and POST /model/unload also take this lock so eviction never races an in-flight
 # transcription. get_session()/manager.ensure() are always called while holding
 # it (or from within a run_transcribe closure that holds it).
-_transcribe_lock = threading.Lock()
+_transcribe_lock = polyasr_align.PriorityGpuLock()
 
 # How many transcription requests are being served right now. Reported on the
 # livestack readiness descriptor as `load.in_flight` so a client picking between
@@ -1150,7 +1150,7 @@ def _align_one_chunk(item, language: Optional[str], max_chunk_seconds: int) -> d
     norm = polyasr_align.normalize_language(language)
     log.info("align chunk %d: offset=%.1fs file=%s",
              chunk_idx, offset, chunk_path.name)
-    with _transcribe_lock, manager.run_scope("align") as model:
+    with _transcribe_lock.batch_scope(), manager.run_scope("align") as model:
         kwargs = {"audio": str(chunk_path), "return_time_stamps": True}
         if norm:
             kwargs["language"] = norm
@@ -1295,7 +1295,7 @@ async def _align_manifest_async(items: list[dict], language: Optional[str],
 async def align(
     file: UploadFile = File(...),
     language: Optional[str] = Form(None),
-    max_chunk_seconds: int = Form(270),
+    max_chunk_seconds: int = Form(30),
     model: Optional[str] = Form(None),
 ):
     """Forced alignment (multipart upload, for the non-co-located case): returns
@@ -1401,7 +1401,7 @@ async def align_manifest(payload: dict = Body(...)):
     if not isinstance(manifest, list) or not manifest:
         raise HTTPException(status_code=400, detail="manifest must be a non-empty array")
     language = payload.get("language")
-    max_chunk_seconds = int(payload.get("max_chunk_seconds", 270))
+    max_chunk_seconds = int(payload.get("max_chunk_seconds", 30))
 
     items: list[dict] = []
     for idx, entry in enumerate(manifest):
