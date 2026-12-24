@@ -554,14 +554,13 @@ def test_synthetic_stop_decodes_long_tail_in_bounded_chunks_not_one_blob(monkeyp
             return ""
         # Qwen non-streaming behaviour observed on zz-joe: a single 60 s blob
         # decodes to immediate EOS ('') without raising.
-        if sec > 30.0:
+        if sec > 20.0:
             return ""
         return "seg-text"
 
     monkeypatch.setattr(server, "_transcribe_buffer", model_like_decode)
     monkeypatch.setattr(server, "compute_embedding", lambda *a, **k: None)
     monkeypatch.setattr(server, "vad_speech_prob", lambda pcm: 1.0)
-    monkeypatch.setattr(server, "STOP_DECODE_MAX_CHUNK_SEC", 25.0, raising=False)
 
     payload = speech(CHUNK_BYTES)
     with TestClient(server.app) as client:
@@ -588,6 +587,6 @@ def test_synthetic_stop_decodes_long_tail_in_bounded_chunks_not_one_blob(monkeyp
                     break
 
     assert final is not None
-    assert max(seen_secs) <= 30.0, f"unbounded decode blob handed to model: {max(seen_secs)}s"
+    assert max(seen_secs) <= 20.0, f"unbounded decode blob handed to model: {max(seen_secs)}s"
     assert final.get("text"), f"long utterance stop returned empty text: {final}"
     assert final.get("recognizedThroughSeq") == 600, final
