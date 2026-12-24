@@ -307,13 +307,19 @@ Speaker filtering constants (`VAD_THRESHOLD` 0.5, `SPEAKER_SIM_THRESHOLD` 0.70,
 `MIN_EMBED_SEC` 1.0, `MIN_COMMIT_SEC` 1.5, `COMMIT_SILENCE_WINDOWS` 4) are
 defined in the server source.
 
-**First-speaker mode** (`POLYASR_FIRST_SPEAKER=1`, MLX server, off by default) is for a unit whose
+**First-speaker mode** (`POLYASR_FIRST_SPEAKER=1`, both servers, off by default) is for a unit whose
 model was trained to write only the person who speaks first. The speaker gate above is off: the model
 decides whose words count. Every byte up to the stop is decoded; the VAD only chooses where pieces end
 (in the ordinary mode it also drops what it does not hear as speech, such as a quiet first word). A long dictation is still decoded in pieces, and every later piece is decoded
 behind the first one, whose text is already known (`first_speaker.py`), so the model can tell who the
 speaker is. A piece where only others talk adds nothing. Do not set it for an ordinary model: that one
 would write everybody.
+Run it as its own service beside the ordinary one: it registers with Harmony as node kind
+`polyasr_first_speaker`, unit `asr_first_speaker`, so nobody asking for ordinary speech recognition is
+sent to it (a meeting would lose everyone but the first speaker). A router whose callers are all
+dictation asks for it with livestack's `HARMONY_ROUTER_DICTATION_KINDS_FIRST=polyasr_first_speaker`.
+On the CUDA server `POLYASR_FIRST_SPEAKER_MODEL` is the merged model's directory, and native streaming
+is off: the model is trained on whole pieces.
 
 ## Session Logs
 

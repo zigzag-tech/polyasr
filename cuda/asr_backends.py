@@ -99,16 +99,34 @@ def _is_quiet(samples: np.ndarray) -> bool:
     return float(magnitude.mean()) < 80 / 32768 and float(magnitude.max()) < 900 / 32768
 
 
+def _before_wait_mark(results) -> list:
+    """R2T2 text ends at its first "|"."""
+    import dataclasses
+    out = []
+    for r in results or []:
+        text = getattr(r, "text", None)
+        if text and "|" in text:
+            if dataclasses.is_dataclass(r):
+                r = dataclasses.replace(r, text=text.split("|", 1)[0])
+            else:
+                r.text = text.split("|", 1)[0]
+        out.append(r)
+    return out
+
+
 class QwenBackend:
     name = "qwen"
 
-    def __init__(self, model: Any, native_streaming: bool, chunk_seconds: float):
+    def __init__(self, model: Any, native_streaming: bool, chunk_seconds: float,
+                 wait_marks: bool = False):
         self.model = model
+        self.wait_marks = wait_marks      # the model is an R2T2 one: keep what precedes "|"
         self.native_streaming = native_streaming
         self.chunk_seconds = chunk_seconds
 
     def transcribe(self, **kwargs):
-        return self.model.transcribe(**kwargs)
+        results = self.model.transcribe(**kwargs)
+        return _before_wait_mark(results) if self.wait_marks else results
 
     def init_stream(self, context: str):
         if not self.native_streaming:
@@ -141,18 +159,7 @@ class R2T2Backend:
         self.max_transcript_chars = max_transcript_chars
 
     def transcribe(self, **kwargs):
-        import dataclasses
-        results = self.model.transcribe(**kwargs)
-        out = []
-        for r in results or []:
-            text = getattr(r, "text", None)
-            if text and "|" in text:
-                if dataclasses.is_dataclass(r):
-                    r = dataclasses.replace(r, text=text.split("|", 1)[0])
-                else:
-                    r.text = text.split("|", 1)[0]
-            out.append(r)
-        return out
+        return _before_wait_mark(self.model.transcribe(**kwargs))
 
     def _new_state(self, context: str):
         return self.model.init_streaming_state(
@@ -281,13 +288,16 @@ def _shutdown_vllm(model: Any) -> None:
         shutdown()
 
 
-def load_backend(settings: dict, *, device: str, dtype: str):
+def load_backend(settings: dict, *, device: str, dtype: str, model_path: str = ""):
+    """`model_path`: a local model to load in place of the pinned one (first-speaker mode)."""
     selected = settings["backend"]
+    wait_marks = bool(model_path)
     if selected == "qwen":
         from qwen_asr import Qwen3ASRModel
         from huggingface_hub import snapshot_download
         cfg = settings["qwen"]
-        model_path = snapshot_download(repo_id=cfg["model"], revision=cfg["revision"])
+        model_path = (model_path or snapshot_download(
+        repo_id=cfg["model"], revision=cfg["revision"]))
         if cfg["runtime"] == "vllm":
             model = Qwen3ASRModel.LLM(model_path, dtype=dtype, max_new_tokens=512)
         else:
@@ -298,12 +308,13 @@ def load_backend(settings: dict, *, device: str, dtype: str):
                 model_path, dtype=torch_dtype, device_map=device,
                 max_new_tokens=512,
             )
-        return QwenBackend(model, cfg["native_streaming"], cfg["chunk_seconds"])
+        return QwenBackend(model, cfg["native_streaming"], cfg["chunk_seconds"], wait_marks=wait_marks)
 
     from huggingface_hub import snapshot_download
     from r2t2 import R2T2ASRModel
     cfg = settings["r2t2"]
-    model_path = snapshot_download(repo_id=cfg["model"], revision=cfg["revision"])
+    model_path = (model_path or snapshot_download(
+        repo_id=cfg["model"], revision=cfg["revision"]))
     if not Path(model_path).is_dir():
         raise RuntimeError("pinned R2T2 model snapshot is unavailable")
     model = R2T2ASRModel.LLM(

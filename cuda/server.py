@@ -36,6 +36,7 @@ import contextlib
 import threading
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional
 
 import numpy as np
@@ -54,12 +55,13 @@ from livestack_node import ManagedUnit, ModelManager, ResidencyPolicy, free_cuda
 import polyasr_align  # noqa: E402
 import polyasr_public_errors as pub  # noqa: E402
 import polyasr_diarize  # noqa: E402
+from first_speaker import transcribe_after_opening_cuda  # noqa: E402
 from runtime_preflight import validate_pytorch_stack  # noqa: E402
 from asr_backends import load_backend  # noqa: E402
 from backend_config import BackendController, DEFAULTS, context_text  # noqa: E402
 from log_storage import prune_log_storage  # noqa: E402
 from asr_evidence import AsrEvidence, inventory as evidence_inventory  # noqa: E402
-from harmony_units import UNIT_ATTRIBUTES  # noqa: E402
+from harmony_units import FIRST_SPEAKER_KIND, FIRST_SPEAKER_UNIT, UNIT_ATTRIBUTES  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -193,6 +195,10 @@ MIN_EMBED_BYTES_CONST = int(MIN_EMBED_SEC * 16000 * 2)
 # rejected score sat between 0.59 and 0.70 — 69 rejects, 259 s of speech — and
 # each one froze coverage and sent the dictation to a full batch re-upload.
 SPEAKER_SIM_THRESHOLD = float(_env("SPEAKER_SIM_THRESHOLD", "0.50"))
+# The unit serves a model trained to write only the first speaker. The model
+# alone decides whose words count: no speaker gate, and every piece after the
+# first is decoded behind the speaker's opening (first_speaker.py).
+FIRST_SPEAKER = _envflag("FIRST_SPEAKER", "0")
 ASR_PROTOCOL_VERSION = 1
 ASR_FRAME_MAGIC = b"BASR"
 ASR_FRAME_HEADER_BYTES = 16
@@ -287,6 +293,7 @@ class AsrProtocolSession:
         # NEW socket carried, so every final after a mid-dictation reconnect
         # read as uncovered and sent the client to a full re-upload.
         self.ledger = None
+        self.opening = None
         self.final_text = None
         self.final_stop_id = None
         # Coverage proof for the cached final: the highest contiguous client
@@ -443,7 +450,7 @@ def _load_asr_model():
     settings = _asr_settings()
     log.info("Loading ASR model %s on %s (%s, backend=%s) ...",
              _model_name(), DEVICE, DTYPE, settings["backend"])
-    model = load_backend(settings, device=DEVICE, dtype=DTYPE)
+    model = load_backend(settings, device=DEVICE, dtype=DTYPE, model_path=FIRST_SPEAKER_MODEL)
     _loaded_backend = model
     log.info("ASR model loaded successfully.")
     return model
@@ -526,14 +533,23 @@ def _free_asr_backend():
     free_cuda()
 
 
+# A first-speaker server is another kind of node with another unit name; see the
+# MLX server.py for why.
+ASR_UNIT = FIRST_SPEAKER_UNIT if FIRST_SPEAKER else "asr"
+NODE_KIND = FIRST_SPEAKER_KIND if FIRST_SPEAKER else "polyasr"
+# The merged first-speaker model: a local directory, not a pinned hub revision.
+FIRST_SPEAKER_MODEL = _env("FIRST_SPEAKER_MODEL", "") if FIRST_SPEAKER else ""
 _UNITS = {
     # footprint = VRAM bytes (weights + peak activation). Initial estimates from the
     # 2026-06-27 align OOM + /health; refine with livestack_node.measure_footprint().
-    "asr": ManagedUnit("asr", _load_asr_model, _free_asr_backend, attributes=UNIT_ATTRIBUTES["asr"], footprint=8_000_000_000,
-                       residency_policy=_RESIDENCY_TIERS[_asr_tier]),
-    "align": ManagedUnit("align", _load_align_model, free_cuda, attributes=UNIT_ATTRIBUTES["align"], footprint=3_000_000_000),
-    "diarize": ManagedUnit("diarize", _load_diarize_model, free_cuda, attributes=UNIT_ATTRIBUTES["diarize"], footprint=2_500_000_000),
+    ASR_UNIT: ManagedUnit(ASR_UNIT, _load_asr_model, _free_asr_backend, attributes=UNIT_ATTRIBUTES[ASR_UNIT], footprint=8_000_000_000,
+                          residency_policy=_RESIDENCY_TIERS[_asr_tier]),
 }
+if not FIRST_SPEAKER:
+    _UNITS |= {
+        "align": ManagedUnit("align", _load_align_model, free_cuda, attributes=UNIT_ATTRIBUTES["align"], footprint=3_000_000_000),
+        "diarize": ManagedUnit("diarize", _load_diarize_model, free_cuda, attributes=UNIT_ATTRIBUTES["diarize"], footprint=2_500_000_000),
+    }
 manager = None      # polycore.ModelManager: inert below, replaced by _attach_livestack()
 residence = None    # LivestackCoordinator (None until _attach_livestack())
 
@@ -542,7 +558,7 @@ def get_session():
     """Return the resident ASR model, loading it (and evicting any other unit)
     if needed. Resets the idle timer. Call only from the GPU executor thread or
     code already holding _transcribe_lock."""
-    return manager.ensure("asr")
+    return manager.ensure(ASR_UNIT)
 
 
 def get_vad():
@@ -779,8 +795,8 @@ def rms_energy(pcm_data: bytes) -> float:
 
 
 def native_streaming_available() -> bool:
-    if FAKE_TRANSCRIBE:
-        return False
+    if FAKE_TRANSCRIBE or FIRST_SPEAKER:
+        return False        # a first-speaker model is trained on whole pieces
     with _transcribe_lock:
         session = get_session()
     return bool(getattr(session, "native_streaming", False))
@@ -906,7 +922,7 @@ def _attach_livestack() -> None:
             cfg = _asr_settings()
             name = backend_controller.active or cfg["backend"]
             selected = cfg[name]
-            streaming = "native" if name == "r2t2" or selected.get("native_streaming") else "synthetic"
+            streaming = "synthetic" if FIRST_SPEAKER else "native" if name == "r2t2" or selected.get("native_streaming") else "synthetic"
             from harmony_units import model_family
             inv = evidence_inventory(backend=name, model=selected["model"],
                                      model_revision=selected["revision"], streaming=streaming,
@@ -916,7 +932,7 @@ def _attach_livestack() -> None:
             inv["align_family"] = model_family(align_model)
             return inv
 
-        manager, residence = attach(app, host_id=HOST_ID, kind="polyasr", units=_UNITS,
+        manager, residence = attach(app, host_id=HOST_ID, kind=NODE_KIND, units=_UNITS,
                                     idle_seconds=IDLE_EVICT_SECONDS, coload=COLOAD,
                                     gpu_call=_gpu_call, port=int(_env("PORT", "8766")),
                                     in_flight=_count, inventory=_inventory)
@@ -954,7 +970,7 @@ def _activate_configured_backend() -> None:
         return
     with _transcribe_lock:
         try:
-            manager.recover("asr")
+            manager.recover(ASR_UNIT)
         except AttributeError as exc:
             # Older LivestackCoordinator deployments predate the optional
             # degradation notification. ModelManager raises only after its
@@ -963,7 +979,7 @@ def _activate_configured_backend() -> None:
             if ("on_degraded" not in str(exc)
                     or _loaded_backend is None
                     or _loaded_backend.name != expected
-                    or not _UNITS["asr"].loaded):
+                    or not _UNITS[ASR_UNIT].loaded):
                 raise
             log.warning("ASR reload succeeded; coordinator has no on_degraded hook")
 
@@ -1631,7 +1647,7 @@ def _process_staged_audio(staging, prev_window, gate_state):
     Silero VAD. Emits events:
       ('audio', bytes, replayed) — a window containing speech; `replayed` marks
                         the attack buffer, whose bytes are already accounted for
-      ('silence', nbytes)        — a window with no speech
+      ('silence', nbytes, bytes) — a window with no speech
       ('boundary',)    — silence run long enough to mark a chunk boundary
 
     A one-window attack buffer (prev_window) is prepended when speech
@@ -1658,7 +1674,7 @@ def _process_staged_audio(staging, prev_window, gate_state):
             gate_state['silence_run'] = 0
             gate_state['gate_was_open'] = True
         else:
-            events.append(('silence', len(window)))
+            events.append(('silence', len(window), window))
             prev_window.clear()
             prev_window.append(window)
             if gate_state.get('gate_was_open'):
@@ -1746,6 +1762,7 @@ async def _ws_transcribe_impl(ws: WebSocket):
     # Stable recognized prefix (see AsrProtocolSession) and the in-flight commit.
     stable_text = ""
     stable_bytes = 0
+    opening = None               # (pcm, text) of the first piece: whose dictation this is
     commit_task = None
     # Highest `upto` whose commit decoded to nothing. Retrying the identical
     # range would spin; the range has to grow before it is worth another pass.
@@ -1795,6 +1812,7 @@ async def _ws_transcribe_impl(ws: WebSocket):
             stable_bytes=stable_bytes,
         )
         protocol_session.ledger = ledger
+        protocol_session.opening = opening
 
     def hydrate_from_protocol_session(sess: AsrProtocolSession) -> None:
         nonlocal ledger
@@ -1804,7 +1822,7 @@ async def _ws_transcribe_impl(ws: WebSocket):
         nonlocal partial_audio, staging, gate_state, reference_embedding
         nonlocal last_partial_text, raw_signal_bytes
         nonlocal raw_signal_bytes_at_last_partial, native_stream_state
-        nonlocal stable_text, stable_bytes
+        nonlocal stable_text, stable_bytes, opening
         gated_audio = bytearray(sess.gated_audio)
         pending_audio = bytearray(sess.pending_audio)
         raw_audio = bytearray(sess.raw_audio())
@@ -1820,6 +1838,7 @@ async def _ws_transcribe_impl(ws: WebSocket):
         # A resumed session keeps the work it already paid for.
         stable_text = sess.stable_text
         stable_bytes = sess.stable_bytes
+        opening = sess.opening
 
     def ack_frontier_seq() -> int:
         """Highest contiguous seq this socket may ack without getting too far ahead
@@ -2020,8 +2039,14 @@ async def _ws_transcribe_impl(ws: WebSocket):
         for ev in events:
             if ev[0] == 'silence':
                 ledger.note_silence(ev[1])
+                if FIRST_SPEAKER:
+                    # Every byte up to the button press is decoded. The VAD only
+                    # picks where pieces end: it misses quiet first words.
+                    pending_audio.extend(ev[2])
             elif ev[0] == 'audio':
                 ledger.note_speech(len(ev[1]), replayed=ev[2])
+                if FIRST_SPEAKER and ev[2]:
+                    continue          # the attack window is in already
                 pending_audio.extend(ev[1])
                 partial_audio.extend(ev[1])
             elif ev[0] == 'boundary':
@@ -2040,7 +2065,7 @@ async def _ws_transcribe_impl(ws: WebSocket):
 
                 # Speaker check (off-thread — embedding takes ~30-50ms).
                 chunk_bytes = bytes(pending_audio)
-                embedding = await loop.run_in_executor(
+                embedding = None if FIRST_SPEAKER else await loop.run_in_executor(
                     None, compute_embedding, chunk_bytes)
 
                 accept = True
@@ -2107,17 +2132,21 @@ async def _ws_transcribe_impl(ws: WebSocket):
             return bytes(buf[-PARTIAL_WINDOW_BYTES:]), None, ""
         return bytes(buf), None, ""
 
-    async def transcribe_partial(buf: bytes) -> str:
+    async def decode_piece(buf: bytes, start: int) -> Optional[str]:
+        """Decode accepted audio that begins at byte `start`; in first-speaker
+        mode, a later piece is decoded behind the first one."""
+        after = opening if FIRST_SPEAKER and start > 0 else None
+        return await _transcribe_buffer(
+            bytearray(buf), context=asr_context,
+            **({"opening": after} if after else {}))
+
+    async def transcribe_partial(buf: bytes, start: int = 0) -> str:
         """Transcribe the last N seconds of audio for live partials.
         Uses a sliding window so long utterances don't blow up.
         Returns stripped text ("" if empty/failed)."""
         if len(buf) < int(BYTES_PER_SEC * 0.3):
             return ""
-        text = (
-            await _transcribe_buffer(bytearray(buf), context=asr_context)
-            or ""
-        ).strip()
-        return text
+        return (await decode_piece(buf, start) or "").strip()
 
     async def run_partial(buf: bytes, signal_snapshot: int,
                           prefix_bytes=None, prefix_text: str = "") -> None:
@@ -2129,7 +2158,9 @@ async def _ws_transcribe_impl(ws: WebSocket):
             "signal_bytes": signal_snapshot,
         })
         try:
-            text = await transcribe_partial(buf)
+            # None = the sliding window, which is past the opening by now.
+            text = await transcribe_partial(
+                buf, len(gated_audio) if prefix_bytes is None else prefix_bytes)
             if prefix_bytes is not None:
                 partial_decode = (prefix_bytes, buf, text)
                 text = join_transcript(prefix_text, text)
@@ -2159,18 +2190,18 @@ async def _ws_transcribe_impl(ws: WebSocket):
 
     async def run_stable_commit(start: int, upto: int) -> None:
         """Decode one immutable segment of accepted audio, once."""
-        nonlocal stable_text, stable_bytes, stable_commit_empty_upto
+        nonlocal stable_text, stable_bytes, stable_commit_empty_upto, opening
         segment = bytes(gated_audio[start:upto])
         began = time.monotonic()
-        text = (
-            await _transcribe_buffer(bytearray(segment), context=asr_context)
-            or ""
-        ).strip()
+        heard = await decode_piece(segment, start)
+        text = (heard or "").strip()
         if stable_bytes != start:
             # Another commit advanced the frontier while we were decoding.
             slog.event("stable_prefix_superseded", {"start": start})
             return
-        if not text:
+        # A first-speaker model writes nothing for a piece where only others talk;
+        # that piece is done. Everywhere else, and when inference failed:
+        if not text and not (FIRST_SPEAKER and start > 0 and heard is not None):
             # An empty decode is not a decoded prefix. Advancing on it retires
             # audio that no transcript represents — a swallowed failure inside
             # `_transcribe_buffer` looks exactly like this — so leave the
@@ -2181,6 +2212,8 @@ async def _ws_transcribe_impl(ws: WebSocket):
                 "decode_ms": int((time.monotonic() - began) * 1000),
             })
             return
+        if FIRST_SPEAKER and start == 0:
+            opening = (segment, text)
         stable_bytes = upto
         stable_text = join_transcript(stable_text, text)
         sync_protocol_session()
@@ -2266,7 +2299,8 @@ async def _ws_transcribe_impl(ws: WebSocket):
             tail_text = partial_decode[2]
         elif tail:
             tail_text = (
-                await _transcribe_chunked(tail, asr_context)
+                await (decode_piece(tail, stable_bytes) if FIRST_SPEAKER
+                       else _transcribe_chunked(tail, asr_context))
                 or ""
             ).strip()
         final_text = join_transcript(stable_text, tail_text)
@@ -2768,7 +2802,7 @@ async def _ws_transcribe_impl(ws: WebSocket):
                         chunk_bytes = bytes(pending_audio)
                         accept = True
                         sim_val = None
-                        if reference_embedding is not None:
+                        if reference_embedding is not None and not FIRST_SPEAKER:
                             emb = await loop.run_in_executor(
                                 None, compute_embedding, chunk_bytes)
                             if emb is not None:
@@ -2871,9 +2905,14 @@ async def _transcribe_chunked(audio_bytes, context: str = "") -> str:
     handed a single >30 s blob — observed on zz-joe for a 60 s stop tail. Returns
     "" when any non-silent sub-piece decodes empty so the caller never claims
     coverage over words the decoder dropped; silent pieces may be empty.
+
+    A first-speaker model gets the audio whole: a later chunk would not hold the
+    speaker's opening, and writing nothing for one is a valid answer.
     """
     if not audio_bytes:
         return ""
+    if FIRST_SPEAKER:
+        return await _transcribe_buffer(bytearray(audio_bytes), context=context) or ""
     step = int(max(1.0, float(STOP_DECODE_MAX_CHUNK_SEC)) * BYTES_PER_SEC)
     out = ""
     for off in range(0, len(audio_bytes), step):
@@ -2887,8 +2926,12 @@ async def _transcribe_chunked(audio_bytes, context: str = "") -> str:
     return out
 
 
-async def _transcribe_buffer(audio_buffer: bytearray, context: str = "") -> str:
-    """Transcribe the accumulated PCM16 buffer. Passes a (np.float32, 16000)
+async def _transcribe_buffer(audio_buffer: bytearray, context: str = "",
+                             opening: Optional[tuple] = None) -> Optional[str]:
+    """Transcribe the accumulated PCM16 buffer. None = inference failed, which
+    is not the same as "" (heard, nothing to write). `opening` = (pcm, text) of
+    the speaker's opening, for a first-speaker model decoding a piece that does
+    not start with it. Passes a (np.float32, 16000)
     tuple directly to qwen-asr so we skip a WAV write/read on the partial hot
     path — meaningful at 1 partial/second."""
     if len(audio_buffer) == 0:
@@ -2907,13 +2950,17 @@ async def _transcribe_buffer(audio_buffer: bytearray, context: str = "") -> str:
             kwargs["context"] = context
         def run_transcribe():
             with _transcribe_lock:
+                if opening is not None:
+                    return SimpleNamespace(text=transcribe_after_opening_cuda(
+                        get_session().model, pcm_to_float32(opening[0]), opening[1],
+                        wav, context=context).split("|", 1)[0])
                 return get_session().transcribe(**kwargs)
 
         result = await loop.run_in_executor(None, run_transcribe)
         return _flatten_result_text(result)
     except Exception:
         log.exception("Transcription error")
-        return ""
+        return None
 
 
 if __name__ == "__main__":

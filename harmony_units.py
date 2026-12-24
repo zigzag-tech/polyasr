@@ -18,6 +18,11 @@ UNIT_ATTRIBUTES = {
 }
 
 
+# A first-speaker server (POLYASR_FIRST_SPEAKER=1): its own node kind and unit, see server.py.
+FIRST_SPEAKER_KIND = "polyasr_first_speaker"
+FIRST_SPEAKER_UNIT = "asr_first_speaker"
+
+
 def model_family(model: str) -> str:
     low = (model or "").lower()
     if "confucius4-r2t2" in low:
@@ -50,6 +55,14 @@ UNIT_ATTRIBUTES["asr"] = {
     "asr_model": _MODEL,
     "asr_family": model_family(_MODEL),
 }
+UNIT_ATTRIBUTES[FIRST_SPEAKER_UNIT] = {
+    **UNIT_ATTRIBUTES["asr"],
+    "task": "first_speaker_speech_to_text",
+    "first_speaker": True,
+}
+
+_FIRST_SPEAKER = os.environ.get("POLYASR_FIRST_SPEAKER", "0").lower() not in ("0", "false", "no")  # as server._envflag
 
 if __name__ == "__main__":
-    print(json.dumps([{"kind": k, "attributes": v} for k, v in UNIT_ATTRIBUTES.items()]))
+    print(json.dumps([{"kind": k, "attributes": v} for k, v in UNIT_ATTRIBUTES.items()
+                      if (k == FIRST_SPEAKER_UNIT) == _FIRST_SPEAKER]))

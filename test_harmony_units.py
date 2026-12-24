@@ -13,9 +13,11 @@ ROOT = Path(__file__).resolve().parent
 
 def test_every_unit_both_servers_register_carries_its_declared_attributes():
     for server in (ROOT / "cuda" / "server.py", ROOT / "server.py"):
-        units = re.findall(r'"(\w+)": ManagedUnit\("\1", [^\n]*attributes=UNIT_ATTRIBUTES\["\1"\]',
+        units = re.findall(r'("?)(\w+)\1: ManagedUnit\(\1\2\1, [^\n]*attributes=UNIT_ATTRIBUTES\[\1\2\1\]',
                            server.read_text())
-        assert sorted(units) == sorted(UNIT_ATTRIBUTES), server
+        # ASR_UNIT is `asr`, or `asr_first_speaker` in first-speaker mode.
+        assert sorted(name for _, name in units) == ["ASR_UNIT", "align", "diarize"], server
+        assert set(UNIT_ATTRIBUTES) == {"asr", "asr_first_speaker", "align", "diarize"}
 
 
 def test_the_probe_prints_the_rows_a_process_node_merges():
@@ -24,3 +26,21 @@ def test_the_probe_prints_the_rows_a_process_node_merges():
     rows = json.loads(out.stdout)
     assert {r["kind"] for r in rows} == {"asr", "align", "diarize"}
     assert all(r["attributes"]["class"] == "speech" for r in rows)
+
+
+def test_a_first_speaker_server_offers_only_its_own_unit():
+    import json, os, subprocess, sys
+    from pathlib import Path
+    here = Path(__file__).resolve().parent
+
+    def rows(flag):
+        out = subprocess.run([sys.executable, str(here / "harmony_units.py")], capture_output=True, text=True,
+                             check=True, env={**os.environ, "POLYASR_FIRST_SPEAKER": flag}).stdout
+        return {r["kind"]: r["attributes"] for r in json.loads(out)}
+
+    assert set(rows("0")) == {"asr", "align", "diarize"}
+    only = rows("1")
+    assert set(only) == {"asr_first_speaker"}
+    # `task` differs too: a need for ordinary speech_to_text must not match it.
+    assert only["asr_first_speaker"]["first_speaker"] is True
+    assert only["asr_first_speaker"]["task"] != "speech_to_text"

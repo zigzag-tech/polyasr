@@ -37,7 +37,7 @@ def dictate(monkeypatch, first_speaker_mode, decode, seconds=(9, 9, 3)):
 
     monkeypatch.setattr(server, "FIRST_SPEAKER", first_speaker_mode)
     monkeypatch.setattr(server, "ASR_PARTIALS_ENABLED", False)
-    monkeypatch.setattr(server, "ASR_NATIVE_STREAMING", False)
+    monkeypatch.setattr(server, "ASR_NATIVE_STREAMING", False, raising=False)
     monkeypatch.setattr(server, "_transcribe_buffer", fake)
     monkeypatch.setattr(server, "compute_embedding", embedding)
     monkeypatch.setattr(server, "vad_speech_prob", lambda pcm: 1.0 if any(pcm) else 0.0)
@@ -97,3 +97,13 @@ def test_a_long_tail_is_decoded_whole_behind_the_opening(monkeypatch):
     calls, text = dictate(monkeypatch, True, lambda n, sec, o: f"p{n}", seconds=(9, 1, 17))
     assert max(sec for sec, _ in calls) > server.STOP_DECODE_MAX_CHUNK_SEC
     assert [o is None for _, o in calls].count(True) == 1
+
+
+@pytest.mark.parametrize("flag,kind,units", [
+    ("0", "polyasr", ["align", "asr", "diarize"]), ("1", "polyasr_first_speaker", ["asr_first_speaker"])])
+def test_the_mode_decides_what_the_node_offers(flag, kind, units):
+    import os, subprocess, sys
+    out = subprocess.run([sys.executable, "-c", "import server; print('NODE', server.NODE_KIND, sorted(server._UNITS))"],
+                         capture_output=True, text=True, cwd=os.path.dirname(server.__file__),
+                         env={**os.environ, "POLYASR_FIRST_SPEAKER": flag})
+    assert f"NODE {kind} {units}" in out.stdout, out.stderr[-800:]

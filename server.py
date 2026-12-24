@@ -50,7 +50,7 @@ import polyasr_public_errors as pub  # noqa: E402
 import polyasr_diarize  # noqa: E402
 from first_speaker import transcribe_after_opening  # noqa: E402
 from asr_evidence import AsrEvidence, inventory as evidence_inventory  # noqa: E402
-from harmony_units import UNIT_ATTRIBUTES  # noqa: E402
+from harmony_units import FIRST_SPEAKER_KIND, FIRST_SPEAKER_UNIT, UNIT_ATTRIBUTES  # noqa: E402
 
 os.environ["PATH"] = "/opt/homebrew/bin:" + os.environ.get("PATH", "")
 
@@ -695,12 +695,20 @@ def _load_diarize_model():
 # footprint = Metal bytes (weights + peak activation), mirrors the CUDA node's
 # estimates; refine with livestack_node.measure_footprint(). All units yield
 # to Harmony; a dictation service must not impose a permanent GPU floor.
+# A first-speaker server is another kind of node with another unit name, so a
+# caller asking for ordinary speech recognition can never be sent to it: it
+# leaves out everybody but the first speaker (a meeting would lose the rest).
+ASR_UNIT = FIRST_SPEAKER_UNIT if FIRST_SPEAKER else "asr"
+NODE_KIND = FIRST_SPEAKER_KIND if FIRST_SPEAKER else "polyasr"
 _UNITS = {
-    "asr": ManagedUnit("asr", _load_asr_model, free_mlx, attributes=UNIT_ATTRIBUTES["asr"], footprint=5_000_000_000,
-                       residency_policy=ResidencyPolicy.UNPINNED),
-    "align": ManagedUnit("align", _load_align_models, free_mlx, attributes=UNIT_ATTRIBUTES["align"], footprint=3_000_000_000),
-    "diarize": ManagedUnit("diarize", _load_diarize_model, free_mlx, attributes=UNIT_ATTRIBUTES["diarize"], footprint=2_500_000_000),
+    ASR_UNIT: ManagedUnit(ASR_UNIT, _load_asr_model, free_mlx, attributes=UNIT_ATTRIBUTES[ASR_UNIT], footprint=5_000_000_000,
+                          residency_policy=ResidencyPolicy.UNPINNED),
 }
+if not FIRST_SPEAKER:
+    _UNITS |= {
+        "align": ManagedUnit("align", _load_align_models, free_mlx, attributes=UNIT_ATTRIBUTES["align"], footprint=3_000_000_000),
+        "diarize": ManagedUnit("diarize", _load_diarize_model, free_mlx, attributes=UNIT_ATTRIBUTES["diarize"], footprint=2_500_000_000),
+    }
 # The manager + residency policy (LocalCoordinator standalone, or livestack's
 # LivestackCoordinator) is wired by attach() once `app` exists, below.
 manager = None      # polycore.ModelManager: inert below, replaced by _attach_livestack()
@@ -710,7 +718,7 @@ residence = None    # LivestackCoordinator (None until _attach_livestack())
 def get_session():
     """Return the resident ASR session, loading it (evicting any other unit) if
     needed. Resets the idle timer. Call from within _transcribe_lock."""
-    return manager.ensure("asr")
+    return manager.ensure(ASR_UNIT)
 
 
 def get_vad():
@@ -1054,11 +1062,11 @@ def _attach_livestack() -> None:
             inv["align_family"] = model_family(ALIGN_ASR_MODEL)
             return inv
 
-        manager, residence = attach(app, host_id=HOST_ID, kind="polyasr", units=_UNITS,
+        manager, residence = attach(app, host_id=HOST_ID, kind=NODE_KIND, units=_UNITS,
                                     idle_seconds=IDLE_EVICT_SECONDS, coload=COLOAD,
                                     gpu_call=_gpu_call, port=int(_env("PORT", "8765")),
                                     in_flight=_busy, inventory=_inventory)
-        log.info("livestack residence attached (host=%s, kind=polyasr)", HOST_ID)
+        log.info("livestack residence attached (host=%s, kind=%s)", HOST_ID, NODE_KIND)
     except ImportError as exc:
         raise RuntimeError("PolyASR requires Livestack Harmony; refusing standalone GPU residency") from exc
 
@@ -1136,7 +1144,7 @@ async def health():
     # all; when the model is legitimately evicted and the weights are fine, the
     # cheap weights check is the health signal (we don't resurrect it just to
     # probe). But an evicted model whose weights are GONE is degraded.
-    servable = "asr" in manager.resident
+    servable = ASR_UNIT in manager.resident
     status, reasons = compute_health(
         weights_present=weights_present,
         probe_enabled=_probe_state["enabled"] and servable,
@@ -3274,7 +3282,7 @@ async def _keepwarm_loop():
         except Exception:
             log.exception("weights check failed")
 
-        evicted = IDLE_EVICT_SECONDS > 0 and "asr" not in manager.resident
+        evicted = IDLE_EVICT_SECONDS > 0 and ASR_UNIT not in manager.resident
         if evicted and _live_state["reload_requested"]:
             # A pending reload must never be starved by eviction (it sat
             # unexecuted forever: reload_requested=true, reloads=0). The unit is
