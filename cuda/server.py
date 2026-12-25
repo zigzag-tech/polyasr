@@ -548,7 +548,7 @@ _UNITS = {
 }
 if not FIRST_SPEAKER:
     _UNITS |= {
-        "align": ManagedUnit("align", _load_align_model, free_cuda, attributes=UNIT_ATTRIBUTES["align"], footprint=3_000_000_000),
+        "align": ManagedUnit("align", _load_align_model, free_cuda, attributes=UNIT_ATTRIBUTES["align"], footprint=8_000_000_000),
         "diarize": ManagedUnit("diarize", _load_diarize_model, free_cuda, attributes=UNIT_ATTRIBUTES["diarize"], footprint=2_500_000_000),
     }
 manager = None      # polycore.ModelManager: inert below, replaced by _attach_livestack()

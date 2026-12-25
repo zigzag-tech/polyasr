@@ -44,3 +44,12 @@ def test_a_first_speaker_server_offers_only_its_own_unit():
     # `task` differs too: a need for ordinary speech_to_text must not match it.
     assert only["asr_first_speaker"]["first_speaker"] is True
     assert only["asr_first_speaker"]["task"] != "speech_to_text"
+
+
+def test_cuda_alignment_reserves_space_for_both_models():
+    # With Qwen4 loaded on Whitby, a 3 GB prior admitted a pair of models
+    # that ran out of memory. Leaky measured 6,840,909,824 bytes on load.
+    source = (ROOT / "cuda" / "server.py").read_text()
+    row = next(line for line in source.splitlines() if 'ManagedUnit("align",' in line)
+    declared = int(re.search(r'footprint=([0-9_]+)', row).group(1))
+    assert declared >= 6_840_909_824
