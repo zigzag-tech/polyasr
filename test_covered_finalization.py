@@ -110,7 +110,7 @@ class DecodeSpy:
         monkeypatch.setattr(
             server,
             "vad_speech_prob",
-            lambda pcm: 0.0 if not any(pcm) else 1.0,
+            lambda pcm, _: 0.0 if not any(pcm) else 1.0,
         )
 
     def mark(self) -> int:
@@ -681,7 +681,7 @@ def test_a_discarded_span_cannot_report_full_coverage(client, monkeypatch):
     monkeypatch.setattr(server, "_transcribe_buffer", fake_decode)
     monkeypatch.setattr(server, "compute_embedding", alternating_embedding)
     monkeypatch.setattr(
-        server, "vad_speech_prob", lambda pcm: 0.0 if not any(pcm) else 1.0
+        server, "vad_speech_prob", lambda pcm, _: 0.0 if not any(pcm) else 1.0
     )
 
     with TestClient(server.app) as client_:

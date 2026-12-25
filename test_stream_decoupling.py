@@ -560,7 +560,7 @@ def test_synthetic_stop_decodes_long_tail_in_bounded_chunks_not_one_blob(monkeyp
 
     monkeypatch.setattr(server, "_transcribe_buffer", model_like_decode)
     monkeypatch.setattr(server, "compute_embedding", lambda *a, **k: None)
-    monkeypatch.setattr(server, "vad_speech_prob", lambda pcm: 1.0)
+    monkeypatch.setattr(server, "vad_speech_prob", lambda pcm, _: 1.0)
 
     payload = speech(CHUNK_BYTES)
     with TestClient(server.app) as client:

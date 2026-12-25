@@ -15,6 +15,7 @@ Health:
   GET /health
 """
 
+import copy
 import gc
 import os
 import sys
@@ -766,13 +767,24 @@ def pcm_has_signal(pcm: bytes) -> bool:
     return float(abs_samples.mean()) >= 80 or int(abs_samples.max()) >= 900
 
 
-def vad_speech_prob(pcm_bytes: bytes) -> float:
+def vad_for(gate_state: dict):
+    """This utterance's own VAD: the shared weights, its own memory. Silero is
+    recurrent. With one memory for the whole process, an utterance began with
+    whatever the previous one left, which could deafen the VAD to all of it, and
+    simultaneous utterances disturbed each other."""
+    if gate_state.get('vad') is None:
+        gate_state['vad'] = copy.copy(get_vad())
+        gate_state['vad'].reset_states()
+    return gate_state['vad']
+
+
+def vad_speech_prob(pcm_bytes: bytes, gate_state: dict) -> float:
     """Max Silero-VAD speech probability across the chunks in *pcm_bytes*."""
     samples = pcm_to_float32(pcm_bytes)
     if len(samples) < VAD_CHUNK_SAMPLES:
         return 0.0
     import torch
-    model = get_vad()
+    model = vad_for(gate_state)
     max_prob = 0.0
     for i in range(0, len(samples) - VAD_CHUNK_SAMPLES + 1, VAD_CHUNK_SAMPLES):
         chunk = torch.from_numpy(samples[i:i + VAD_CHUNK_SAMPLES])
@@ -1676,6 +1688,12 @@ PARTIAL_WINDOW_BYTES = int(PARTIAL_WINDOW_SEC * BYTES_PER_SEC)
 # VAD windowing: 160ms analysis windows (5 Silero chunks each).
 GATE_WINDOW_SEC = 0.16
 GATE_WINDOW_BYTES = int(GATE_WINDOW_SEC * BYTES_PER_SEC)
+# Audio kept from before the first speech the VAD hears: it misses quiet first
+# words (12 lost over 112 dictations; it hears speech within 1.2 s). Must stay
+# well under STOP_DECODE_MAX_CHUNK_SEC, or a stop's first chunk could hold no
+# speech, decode empty and void the whole final.
+LEAD_IN_SEC = 3.0
+LEAD_IN_WINDOWS = int(LEAD_IN_SEC / GATE_WINDOW_SEC)
 
 # Incremental commit: after this many consecutive non-speech windows (and
 # at least MIN_COMMIT_SEC of pending speech), run speaker check and
@@ -1801,11 +1819,15 @@ def _process_staged_audio(staging, prev_window, gate_state):
                         the attack buffer, whose bytes are already accounted for
       ('silence', nbytes, bytes) — a window with no speech
       ('boundary',)    — silence run long enough to mark a chunk boundary
+      ('lead', bytes)  — what came before the first speech, already accounted
+                        for as silence
 
     A one-window attack buffer (prev_window) is prepended when speech
-    resumes so onsets aren't clipped.
+    resumes so onsets aren't clipped. Before the first speech it holds up to
+    LEAD_IN_WINDOWS, because the VAD misses quiet first words.
 
     gate_state: dict with 'silence_run' (int), 'gate_was_open' (bool),
+    'heard_speech' (bool), 'lead_bytes' (int), 'vad' (see vad_for),
     tracked across calls so boundaries can span receive iterations.
     """
     events = []
@@ -1813,22 +1835,26 @@ def _process_staged_audio(staging, prev_window, gate_state):
         window = bytes(staging[:GATE_WINDOW_BYTES])
         del staging[:GATE_WINDOW_BYTES]
 
-        is_speech = vad_speech_prob(window) >= VAD_THRESHOLD
+        is_speech = vad_speech_prob(window, gate_state) >= VAD_THRESHOLD
 
         if is_speech:
             if prev_window:
                 # The attack buffer: a silence window already accounted for,
                 # replayed so the onset isn't clipped. Marked so the coverage
                 # ledger does not count its bytes a second time.
-                events.append(('audio', prev_window[0], True))
+                if len(prev_window) > 1:
+                    events.append(('lead', b"".join(prev_window[:-1])))
+                events.append(('audio', prev_window[-1], True))
                 prev_window.clear()
             events.append(('audio', window, False))
             gate_state['silence_run'] = 0
             gate_state['gate_was_open'] = True
+            gate_state['heard_speech'] = True
         else:
             events.append(('silence', len(window), window))
-            prev_window.clear()
+            keep = 1 if gate_state.get('heard_speech') else LEAD_IN_WINDOWS
             prev_window.append(window)
+            del prev_window[:-keep]
             if gate_state.get('gate_was_open'):
                 gate_state['silence_run'] += 1
                 if gate_state['silence_run'] >= COMMIT_SILENCE_WINDOWS:
@@ -2194,6 +2220,10 @@ async def ws_transcribe(ws: WebSocket):
                     # Every byte up to the button press is decoded. The VAD only
                     # picks where pieces end: it misses quiet first words.
                     pending_audio.extend(ev[2])
+            elif ev[0] == 'lead':
+                if not FIRST_SPEAKER:     # there it is in already
+                    pending_audio.extend(ev[1])
+                    gate_state['lead_bytes'] = len(ev[1])
             elif ev[0] == 'audio':
                 ledger.note_speech(len(ev[1]), replayed=ev[2])
                 if FIRST_SPEAKER and ev[2]:
@@ -2201,7 +2231,8 @@ async def ws_transcribe(ws: WebSocket):
                 pending_audio.extend(ev[1])
                 partial_audio.extend(ev[1])
             elif ev[0] == 'boundary':
-                if len(pending_audio) < MIN_COMMIT_BYTES:
+                lead = gate_state.get('lead_bytes', 0)
+                if len(pending_audio) - lead < MIN_COMMIT_BYTES:
                     # DEFER, do not delete. A segment this short is a poor unit
                     # to run a speaker embedding on (MIN_EMBED_SEC), which is
                     # the only reason the boundary is refused — the audio itself
@@ -2214,10 +2245,11 @@ async def ws_transcribe(ws: WebSocket):
                         "pending_bytes": len(pending_audio)})
                     continue
 
-                # Speaker check (off-thread — embedding takes ~30-50ms).
+                # Speaker check (off-thread — embedding takes ~30-50ms), on what
+                # the VAD heard as speech: the lead-in may be somebody else.
                 chunk_bytes = bytes(pending_audio)
                 embedding = None if FIRST_SPEAKER else await loop.run_in_executor(
-                    None, compute_embedding, chunk_bytes)
+                    None, compute_embedding, chunk_bytes[lead:])
 
                 accept = True
                 sim_val = None
@@ -2262,6 +2294,7 @@ async def ws_transcribe(ws: WebSocket):
                         "coverage_frozen": True})
 
                 pending_audio.clear()
+                gate_state['lead_bytes'] = 0
 
     def partial_snapshot():
         """Audio for the next partial, and the stable prefix it continues.

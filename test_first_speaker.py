@@ -40,7 +40,7 @@ def dictate(monkeypatch, first_speaker_mode, decode, seconds=(9, 9, 3)):
     monkeypatch.setattr(server, "ASR_NATIVE_STREAMING", False, raising=False)
     monkeypatch.setattr(server, "_transcribe_buffer", fake)
     monkeypatch.setattr(server, "compute_embedding", embedding)
-    monkeypatch.setattr(server, "vad_speech_prob", lambda pcm: 1.0 if any(pcm) else 0.0)
+    monkeypatch.setattr(server, "vad_speech_prob", lambda pcm, _: 1.0 if any(pcm) else 0.0)
     sid = f"fs-{time.monotonic_ns()}"
     with TestClient(server.app) as c, c.websocket_connect("/ws/transcribe") as ws:
         calls.clear()
