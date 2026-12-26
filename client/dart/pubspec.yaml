@@ -1,17 +1,26 @@
 name: asr_client
-description: Dart/Flutter client for the polyasr streaming ASR service.
-version: 0.1.0
+description: Dart/Flutter client for the PolyASR streaming ASR service.
+version: 0.2.0
 publish_to: none
 
 environment:
-  sdk: ^3.4.0
+  sdk: ^3.8.0
   flutter: ">=3.24.0"
 
 dependencies:
   flutter:
     sdk: flutter
+  collection: ^1.18.0
+  meta: ^1.12.0
   record: ^6.0.0
   web_socket_channel: ^3.0.1
+  mesh_route:
+    git:
+      url: git@github.com:zigzag-tech/meshlink.git
+      path: packages/mesh_route
+      ref: e6a043723eb6c7dfaf68f636ce8b268e397c3024
 
 dev_dependencies:
-  flutter_lints: ^4.0.0
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter

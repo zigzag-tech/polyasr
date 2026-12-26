@@ -330,8 +330,10 @@ tracked by git.
 
 ## Client
 
-The reusable Dart/Flutter client lives in `client/dart`. Benchday vendors it
-locally; the upstream source of truth is this repo:
+The reusable Dart/Flutter client lives in `client/dart` (package `asr_client`) and
+is the single source of truth for the streaming ASR client (capture, disk spool,
+protocol v2 resume, batch recovery and route failover). Benchday consumes it as a
+git dependency pinned to a commit on `main` (no vendored copy):
 
 ```yaml
 dependencies:
@@ -339,5 +341,12 @@ dependencies:
     git:
       url: git@github.com:zigzag-tech/polyasr.git
       path: client/dart
-      ref: main
+      ref: <commit sha on main>
 ```
+
+The client pins `mesh_route` by git revision in its own `pubspec.yaml` (no sibling
+`meshlink` checkout path). It is ASR-only: PolyTTS (speech synthesis) is selected
+and run independently by the host application's TTS engine/client and is never a
+dependency of `asr_client`. Tests use injected fake recorders/transports
+(`flutter test` in `client/dart`); `no_shipped_endpoints_test.dart` forbids shipping
+production endpoints.
