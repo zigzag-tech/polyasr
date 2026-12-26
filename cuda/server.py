@@ -52,7 +52,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
     sys.path.append(_REPO_ROOT)
 
-from livestack_node import ManagedUnit, ModelManager, ResidencyPolicy, free_cuda, trim_ram  # noqa: E402
+from yakgrid import ManagedUnit, ModelManager, ResidencyPolicy, free_cuda, trim_ram  # noqa: E402
 import polyasr_align  # noqa: E402
 import polyasr_public_errors as pub  # noqa: E402
 import polyasr_diarize  # noqa: E402
@@ -542,7 +542,7 @@ NODE_KIND = FIRST_SPEAKER_KIND if FIRST_SPEAKER else "polyasr"
 FIRST_SPEAKER_MODEL = _env("FIRST_SPEAKER_MODEL", "") if FIRST_SPEAKER else ""
 _UNITS = {
     # footprint = VRAM bytes (weights + peak activation). Initial estimates from the
-    # 2026-06-27 align OOM + /health; refine with livestack_node.measure_footprint().
+    # 2026-06-27 align OOM + /health; refine with yakgrid.measure_footprint().
     ASR_UNIT: ManagedUnit(ASR_UNIT, _load_asr_model, _free_asr_backend, attributes=UNIT_ATTRIBUTES[ASR_UNIT], footprint=8_000_000_000,
                           residency_policy=_RESIDENCY_TIERS[_asr_tier]),
 }
@@ -914,10 +914,10 @@ manager = ModelManager(_UNITS, IDLE_EVICT_SECONDS, coload=COLOAD)
 def _attach_livestack() -> None:
     """Become a livestack node: lease-driven residence exposed under /livestack.
     Call once, before uvicorn starts (attach() adds middleware). The server
-    refuses to run without livestack_node: no standalone GPU residency."""
+    refuses to run without yakgrid: no standalone GPU residency."""
     global manager, residence
     try:
-        from livestack_node import attach
+        from yakgrid import attach
         # `port` is what lets this node report for duty to the host broker on its
         # own — no LIVESTACK_PEERS entry, no broker restart. Same value we hand
         # uvicorn below; the broker cannot infer it, because a POST shows it our

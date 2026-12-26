@@ -44,7 +44,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 _REPO_ROOT = str(Path(__file__).resolve().parent)
 if _REPO_ROOT not in sys.path:
     sys.path.append(_REPO_ROOT)
-from livestack_node import (ModelManager as AsrModelManager, ManagedUnit, ResidencyPolicy,  # noqa: E402
+from yakgrid import (ModelManager as AsrModelManager, ManagedUnit, ResidencyPolicy,  # noqa: E402
                       counting, free_mlx, trim_ram)
 import polyasr_align  # noqa: E402
 import polyasr_public_errors as pub  # noqa: E402
@@ -694,7 +694,7 @@ def _load_diarize_model():
 # idle-evicted like the others. Either way idle-evict reclaims memory for a
 # co-resident polytts/renderer.
 # footprint = Metal bytes (weights + peak activation), mirrors the CUDA node's
-# estimates; refine with livestack_node.measure_footprint(). All units yield
+# estimates; refine with yakgrid.measure_footprint(). All units yield
 # to Harmony; a dictation service must not impose a permanent GPU floor.
 # A first-speaker server is another kind of node with another unit name, so a
 # caller asking for ordinary speech recognition can never be sent to it: it
@@ -1057,10 +1057,10 @@ def _attach_livestack() -> None:
     """Become a livestack node: lease-driven residence exposed under /livestack,
     so a host-broker can arbitrate Metal VRAM across this ASR server and
     co-resident TTS/renderer. Call once, before uvicorn starts (attach() adds
-    middleware). The server refuses to run without livestack_node."""
+    middleware). The server refuses to run without yakgrid."""
     global manager, residence
     try:
-        from livestack_node import attach
+        from yakgrid import attach
         # `port` is what lets this node report for duty to the host broker on its
         # own — no LIVESTACK_PEERS entry, no broker restart. It is the one fact the
         # broker cannot infer (a POST shows it our source address, not what we

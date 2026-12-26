@@ -38,4 +38,5 @@ soundfile==0.14.0
 
 # Livestack model-node kit (sibling repo ~/livestack).
 # Run pip from the polyasr repo root so the relative path resolves on every machine.
--e ../livestack/node-py
+yakgrid @ git+ssh://git@github.com/zigzag-tech/yakgrid.git@5499bed0a0663028d3674d4d9f5d8867bd9420b7#subdirectory=python
+yakgrid-py @ git+ssh://git@github.com/zigzag-tech/yakgrid.git@5499bed0a0663028d3674d4d9f5d8867bd9420b7#subdirectory=crates/py-residency
