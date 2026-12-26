@@ -16,7 +16,7 @@ dependencies:
   web_socket_channel: ^3.0.1
   mesh_route:
     git:
-      url: git@github.com:zigzag-tech/meshlink.git
+      url: git@github.com:zigzag-tech/koihop.git
       path: packages/mesh_route
       ref: e6a043723eb6c7dfaf68f636ce8b268e397c3024
 
