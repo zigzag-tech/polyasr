@@ -52,6 +52,7 @@ part 'src/teardown.dart';
 part 'src/harmony_answer.dart';
 part 'src/ws_failover.dart';
 part 'src/path_backlog.dart';
+part 'src/recovery_deadline.dart';
 
 /// Optional telemetry sink — the host app wires this to its logger so ASR
 /// picker/failover decisions are observable without coupling this package
@@ -141,6 +142,12 @@ class AsrService implements VoiceEngine {
   /// server streams partials, so silence means the streaming path is stalled
   /// and there is nothing to wait for.
   static const Duration _noPartialRecoveryDeadline = Duration(seconds: 5);
+
+  /// Maximum age of a socket's first `warming` frame for which further warming
+  /// heartbeats may re-arm the post-stop no-partial recovery window. Matches the
+  /// router's default cold-admission ceiling (45 s) so load progress extends a
+  /// wait without letting an endless warmer hold a stopped utterance forever.
+  static const Duration _maxWarmingRecoveryWindow = Duration(seconds: 45);
 
   static const int _pcmBytesPerSecond = 16000 * 2;
   static const int _noPartialFailoverMinBytes = _pcmBytesPerSecond * 3;
@@ -1228,65 +1235,6 @@ class AsrService implements VoiceEngine {
     }
   }
 
-  /// A deadline that may escalate but may NOT commit.
-  ///
-  /// The removed behavior is the point: the old timer, on expiry, called
-  /// `onFinal` with `_lastPartialText`. That is how a dictation could arrive in
-  /// the pane missing its final words while the server was still working on
-  /// them. This timer only transfers finalization ownership to batch recovery —
-  /// which then has to prove coverage like everyone else.
-  void _armRecoveryDeadline(DictationSession session) {
-    _recoveryDeadlineTimer?.cancel();
-    var delay = _lastPartialText.isEmpty
-        ? _noPartialRecoveryDeadline
-        : _coverageRecoveryDeadline;
-    if (!_protocolReady) {
-      // Stop landed while the handshake was still in flight. The clock should
-      // start when the server can actually hear us, not when the user tapped.
-      delay += _stopHandshakeGrace;
-    }
-    final generation = _streamGeneration;
-    _recoveryDeadlineTimer =
-        Timer(delay, () => _onRecoveryDeadline(session, generation, delay));
-  }
-
-  /// Fire a test's deadline without waiting out the real one.
-  @visibleForTesting
-  void debugExpireRecoveryDeadlineForTest() {
-    final session = _session;
-    if (session == null) return;
-    _recoveryDeadlineTimer?.cancel();
-    _onRecoveryDeadline(session, _streamGeneration, Duration.zero);
-  }
-
-  void _onRecoveryDeadline(
-    DictationSession session,
-    int generation,
-    Duration delay,
-  ) {
-    _recoveryDeadlineTimer = null;
-    if (generation != _streamGeneration) return;
-    if (!identical(_session, session)) return;
-    if (session.isFinalized) return;
-    _telemetry('warn', 'asr.capture', 'coverage_deadline_expired', {
-      'session_id': session.sessionId,
-      'stop_id': session.stopId,
-      'waited_ms': delay.inMilliseconds,
-      'had_partial': _lastPartialText.isNotEmpty,
-      'ack_seq': _ackedAudioSeq,
-      'final_captured_seq': session.finalCapturedSeq,
-    });
-    final failedEp = _currentEndpoint;
-    if (failedEp != null) {
-      _recordAsrPathFailure(failedEp, 'ws_final_timeout');
-    }
-    // Try the CHEAP recovery first. Nothing arrived and the socket showed no
-    // error, which is the shape of a lost `final` frame — and the engine
-    // caches its stop result, so reissuing the same stop id usually costs a
-    // few hundred bytes instead of the whole recording.
-    unawaited(_reissueStopThenRecover(session, 'coverage_deadline'));
-  }
-
   /// One bounded attempt to resume the SAME finalization, then batch.
   ///
   /// The deadline path — nothing arrived, socket apparently fine — went
@@ -1298,6 +1246,10 @@ class AsrService implements VoiceEngine {
     DictationSession session,
     String reason,
   ) async {
+    // Reissue runs its own bounded `_stopReissueDeadline` wait and explicit
+    // batch handoff; an older timer must not fire underneath it.
+    _recoveryDeadlineTimer?.cancel();
+    _recoveryDeadlineTimer = null;
     if (_stopReissueAttempted || session.isFinalized) {
       if (!session.isFinalized) _enterBatchRecovery(reason);
       return;
@@ -1636,6 +1588,7 @@ class AsrService implements VoiceEngine {
         _enterBatchRecovery('stop_result_expired');
       } else if (type == 'partial' || data.containsKey('partial')) {
         final text = data['partial'] as String;
+        final hadPartialBefore = _lastPartialText.isNotEmpty;
         _lastPartialText = text;
         final partialSession = _session;
         if (partialSession != null) {
@@ -1645,6 +1598,14 @@ class AsrService implements VoiceEngine {
           }
         }
         _cancelNoPartialFailoverWatchdog();
+        // Words arrived after stop: the session now gets the full coverage
+        // budget from this first partial, not the leftover no-partial clock.
+        if (!hadPartialBefore &&
+            _awaitingFinal &&
+            partialSession != null &&
+            !partialSession.isFinalized) {
+          _armRecoveryDeadline(partialSession);
+        }
         // First PCM → first partial. Recorded independently of the picker EWMA
         // below, which is deliberately skipped after a failover; for a latency
         // regression we want the number even when the route changed.
