@@ -23,6 +23,13 @@ enum AsrEngineAnswer {
   unavailable,
 }
 
+/// Whether a `warming` frame from a socket whose first `warming` arrived
+/// [warmingAge] ago still extends a post-stop recovery wait. Pure so the 45 s
+/// ceiling boundary can be tested without a 45 s real-time sleep.
+@visibleForTesting
+bool warmingExtendsPostStopDeadline(Duration warmingAge) =>
+    warmingAge < AsrService._maxWarmingRecoveryWindow;
+
 @immutable
 class AsrEngineState {
   final AsrEngineAnswer answer;
@@ -131,6 +138,18 @@ extension _HarmonyAnswers on AsrService {
       // A load in progress is progress: the no-partial watchdog must not read
       // it as a stalled path and fail over (which re-places and loads again).
       _scheduleNoPartialFailoverWatchdog(force: true);
+      // Post-stop cold load: heartbeats are progress on the same finalization.
+      // Re-arm the silence window while within the bounded warming horizon.
+      final postStopSession = _session;
+      final firstWarmingAt = _harmony.socketWarmingAt;
+      if (_awaitingFinal &&
+          postStopSession != null &&
+          !postStopSession.isFinalized &&
+          firstWarmingAt != null &&
+          warmingExtendsPostStopDeadline(
+              DateTime.now().difference(firstWarmingAt))) {
+        _armRecoveryDeadline(postStopSession);
+      }
       return true;
     }
     if (type == 'error') {
