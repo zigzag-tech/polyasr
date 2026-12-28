@@ -337,6 +337,11 @@ FIRST_SPEAKER = _envflag("FIRST_SPEAKER", "0")
 FIRST_SPEAKER_COLOAD = first_speaker_coload_enabled(os.environ) and not FIRST_SPEAKER
 FIRST_SPEAKER_MODEL = (resolve_fs_model_path(dedicated=FIRST_SPEAKER, darwin=True, env=os.environ)
                        or (MODEL_NAME if FIRST_SPEAKER else ""))
+_fs_strip_marks_raw = os.environ.get("POLYASR_FIRST_SPEAKER_STRIP_WAIT_MARKS", "").strip().lower()
+FIRST_SPEAKER_STRIP_WAIT_MARKS: Optional[bool] = (
+    True if _fs_strip_marks_raw in ("1", "true", "yes")
+    else False if _fs_strip_marks_raw in ("0", "false", "no")
+    else None)
 validate_coload_startup(dedicated=FIRST_SPEAKER, fake=False, env=os.environ)
 ASR_PROTOCOL_VERSION = 1
 ASR_FRAME_MAGIC = b"BASR"
@@ -767,10 +772,12 @@ def _unit_call_kwargs(unit: Optional[str]) -> dict:
 
 def _strip_wait_marks_for(unit: Optional[str]) -> bool:
     if _is_fs_unit(unit):
-        path = (FIRST_SPEAKER_MODEL or MODEL_NAME).lower()
-        if "confucius4-r2t2" in path:
+        if FIRST_SPEAKER_STRIP_WAIT_MARKS is not None:
+            return FIRST_SPEAKER_STRIP_WAIT_MARKS
+        family = model_family(FIRST_SPEAKER_MODEL or MODEL_NAME)
+        if family == "confucius4-r2t2":
             return True
-        if "qwen3-asr" in path:
+        if family == "qwen3-asr":
             return False
         return ASR_BACKEND_NAME == "r2t2-mlx"
     return ASR_BACKEND_NAME == "r2t2-mlx"
@@ -3354,19 +3361,23 @@ def _load_probe_pcm() -> Optional[bytes]:
 
 
 async def _reload_asr_unit() -> None:
-    """Force-evict and reload the asr MLX Session in place, through the same
-    (Harmony-wired) manager the broker coordinates — a cooperative unit reload,
-    not an external process kill. Clears the persistent Session's rotted decode
-    state. Runs on the GPU worker thread (Metal stream is thread-local)."""
+    """Reload ONLY ASR_UNIT's MLX Session in place via manager.recover — never
+    evicting a co-resident unit (unlike unload_now) and never refused by a
+    consumer-lease check (unlike request_evict). Callers invoke this at idle gaps
+    without holding _transcribe_lock; the GPU worker thread takes it here.
+    Runs on the GPU worker thread (Metal stream is thread-local)."""
     def do_reload():
         with _transcribe_lock:
             try:
-                if hasattr(manager, "request_evict"):
-                    manager.request_evict(ASR_UNIT)
-                else:
-                    manager.unload_now()
-            finally:
-                get_session()  # reload a fresh Session for the default unit only
+                return manager.recover(ASR_UNIT)
+            except AttributeError as exc:
+                # Stock LivestackCoordinator predates on_degraded: ModelManager
+                # raises only AFTER _reload + mark_recovered already succeeded.
+                if ("on_degraded" not in str(exc)
+                        or not manager.units[ASR_UNIT].loaded):
+                    raise
+                log.warning("ASR reload succeeded; coordinator has no on_degraded hook")
+                return manager.units[ASR_UNIT].model
     await _run_on_gpu(do_reload)
 
 

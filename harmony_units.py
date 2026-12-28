@@ -130,8 +130,30 @@ UNIT_ATTRIBUTES[FIRST_SPEAKER_UNIT] = {
 _FIRST_SPEAKER = env_flag(os.environ, "FIRST_SPEAKER", False)
 _COLOAD_FS = first_speaker_coload_enabled(os.environ)
 
+def fs_vram_bytes(env=None, platform_name=None) -> int:
+    env = os.environ if env is None else env
+    raw = (env.get("POLYASR_FIRST_SPEAKER_VRAM_BYTES") or "").strip()
+    if raw:
+        try:
+            value = int(raw)
+            if value > 0:
+                return value
+        except ValueError:
+            pass
+    platform_name = sys.platform if platform_name is None else platform_name
+    return 5_000_000_000 if platform_name == "darwin" else 8_000_000_000
+
+
 if __name__ == "__main__":
     kinds = [k for k in UNIT_ATTRIBUTES
              if (k == FIRST_SPEAKER_UNIT) == _FIRST_SPEAKER
              or (_COLOAD_FS and not _FIRST_SPEAKER)]
-    print(json.dumps([{"kind": k, "attributes": UNIT_ATTRIBUTES[k]} for k in kinds]))
+    rows = []
+    for k in kinds:
+        row = {"kind": k, "attributes": UNIT_ATTRIBUTES[k]}
+        # Only FS declares a top-level footprint: process_node.probe_units
+        # auto-adds undeclared units that carry kind + attributes + footprint.
+        if k == FIRST_SPEAKER_UNIT:
+            row["footprint"] = {"vram_bytes": fs_vram_bytes()}
+        rows.append(row)
+    print(json.dumps(rows))

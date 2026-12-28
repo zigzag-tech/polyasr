@@ -458,19 +458,38 @@ assert sorted(server._UNITS) == ["align", "asr", "asr_first_speaker", "diarize"]
 assert server._is_fs_unit("asr_first_speaker") and not server._is_fs_unit("asr")
 assert server._is_fs_unit(None) is False
 
+class FakeUnit:
+    def __init__(self, model):
+        self.model = model
+        self.loaded = True
+
 class FakeMgr:
     def __init__(self):
         self.ensured = []
         self.evicted = []
+        self.recovered = []
+        self.unload_calls = 0
+        self.raise_missing_hook = False
         self._m = {}
+        self.units = {}
         for k, u in server._UNITS.items():
             if k in ("asr", "asr_first_speaker"):
                 self._m[k] = u._loader()  # run real loader -> stub Session
+                self.units[k] = FakeUnit(self._m[k])
     def ensure(self, name):
         self.ensured.append(name)
         return self._m[name]
     def request_evict(self, name):
         self.evicted.append(name)
+    def unload_now(self):
+        self.unload_calls += 1
+    def recover(self, name):
+        self.recovered.append(name)
+        self._m[name] = FakeSession(self._m[name].path)
+        self.units[name].model = self._m[name]
+        if self.raise_missing_hook:
+            raise AttributeError("'LivestackCoordinator' object has no attribute 'on_degraded'")
+        return self._m[name]
     def status(self): return {}
 
 mgr = FakeMgr()
@@ -486,11 +505,40 @@ server.ASR_NATIVE_STREAMING = True
 assert server.native_streaming_available("asr") is True
 assert server.native_streaming_available("asr_first_speaker") is False
 
-# Reload evicts ONLY ASR_UNIT via request_evict, never unload_now (which would drop FS).
+# Reload recovers ONLY ASR_UNIT via recover(name), never unload_now/request_evict,
+# and never touches the co-resident FS Session object.
 import asyncio
 asyncio.run(server._reload_asr_unit())
-assert mgr.evicted == ["asr"], mgr.evicted
-assert "asr_first_speaker" not in mgr.evicted
+assert mgr.recovered == ["asr"], mgr.recovered
+assert mgr.evicted == [] and mgr.unload_calls == 0
+assert server.get_session("asr_first_speaker") is fs_s
+assert server.get_session() is not ord_s  # ordinary session replaced by recover
+
+# Stock LivestackCoordinator without on_degraded raises AFTER reload succeeded:
+# _reload_asr_unit must accept that exact post-reload state (CUDA parity).
+mgr.raise_missing_hook = True
+asyncio.run(server._reload_asr_unit())
+assert mgr.recovered == ["asr", "asr"]
+assert server.get_session("asr_first_speaker") is fs_s
+
+# _strip_wait_marks_for: env override wins; else model_family; else backend default.
+assert os.environ.get("POLYASR_FIRST_SPEAKER_STRIP_WAIT_MARKS") == "1"
+assert server.FIRST_SPEAKER_STRIP_WAIT_MARKS is True
+assert server._strip_wait_marks_for("asr_first_speaker") is True
+server.FIRST_SPEAKER_STRIP_WAIT_MARKS = None
+saved_fs_path = server.FIRST_SPEAKER_MODEL
+server.FIRST_SPEAKER_MODEL = "/models/confucius4-r2t2-custom-name"
+assert server._strip_wait_marks_for("asr_first_speaker") is True
+server.FIRST_SPEAKER_MODEL = "/models/Qwen3-ASR-finetune"
+assert server._strip_wait_marks_for("asr_first_speaker") is False
+server.FIRST_SPEAKER_MODEL = "/models/unlabelled-dir"
+expected_default = (server.ASR_BACKEND_NAME == "r2t2-mlx")
+assert server._strip_wait_marks_for("asr_first_speaker") is expected_default
+server.FIRST_SPEAKER_STRIP_WAIT_MARKS = False
+server.FIRST_SPEAKER_MODEL = "/models/confucius4-r2t2-custom-name"
+assert server._strip_wait_marks_for("asr_first_speaker") is False
+server.FIRST_SPEAKER_MODEL = saved_fs_path
+assert server._strip_wait_marks_for("asr") is (server.ASR_BACKEND_NAME == "r2t2-mlx")
 
 # Unit resolution helper used by both servers.
 u = server.resolve_request_unit
@@ -517,6 +565,7 @@ def test_mlx_coload_units_and_selection_with_stubbed_mlx(tmp_path):
         "PYTHONDONTWRITEBYTECODE": "1",
         "POLYASR_FIRST_SPEAKER_COLOAD": "1",
         "POLYASR_FIRST_SPEAKER_MODEL": str(fs_dir),
+        "POLYASR_FIRST_SPEAKER_STRIP_WAIT_MARKS": "1",
         "PYTHONPATH": str(ROOT),
     })
     proc = subprocess.run([sys.executable, "-c", MLX_STUB_CHILD],
@@ -544,6 +593,95 @@ def test_mlx_coload_missing_model_path_fails_at_import(tmp_path):
                           capture_output=True, text=True, timeout=120)
     assert proc.returncode != 0
     assert "RuntimeError" in proc.stderr and "requires a non-empty" in proc.stderr
+
+
+def test_probe_units_auto_adds_fs_unit_with_footprint_and_model(tmp_path):
+    import livestack_node
+    spec = importlib.util.spec_from_file_location(
+        "polyasr_livestack_process_node_test",
+        Path(livestack_node.__file__).resolve().parent / "process_node.py",
+    )
+    pn = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pn)
+
+    fs_dir = tmp_path / "confucius4-r2t2-first-speaker"
+    fs_dir.mkdir()
+    default_fs_vram = 5_000_000_000 if sys.platform == "darwin" else 8_000_000_000
+    base_env = {
+        "POLYASR_FIRST_SPEAKER": "0",
+        "POLYASR_FIRST_SPEAKER_MODEL": str(fs_dir),
+        "FIRST_SPEAKER_MODEL": str(fs_dir),
+        "POLYASR_FIRST_SPEAKER_VRAM_BYTES": "",
+    }
+
+    def make_config(env_extra):
+        return {
+            "kind": "polyasr",
+            "default_unit": "asr",
+            "cwd": str(ROOT),
+            "units": [
+                {"kind": "asr", "footprint": {"vram_bytes": 8_000_000_000}},
+                {"kind": "align", "footprint": {"vram_bytes": 6_000_000_000}},
+            ],
+            "units_probe": [sys.executable, str(ROOT / "harmony_units.py")],
+            "env": {**base_env, **env_extra},
+        }
+
+    # 1) Coload off: only config's asr + align survive.
+    off = pn.probe_units(make_config({"POLYASR_FIRST_SPEAKER_COLOAD": "0"}))
+    assert {u["kind"] for u in off["units"]} == {"asr", "align"}
+
+    # 2) Env-only coload: FS auto-added even though config.units omitted it.
+    on = pn.probe_units(make_config({"POLYASR_FIRST_SPEAKER_COLOAD": "1"}))
+    by_kind = {u["kind"]: u for u in on["units"]}
+    assert set(by_kind) == {"asr", "align", "asr_first_speaker"}
+    assert on["default_unit"] == "asr"
+    fs_row = by_kind["asr_first_speaker"]
+    assert fs_row["footprint"] == {"vram_bytes": default_fs_vram}
+    assert fs_row["footprint_source"] == "declared"
+    assert fs_row["attributes"]["asr_model"] == str(fs_dir)
+    assert fs_row["attributes"]["first_speaker"] is True
+    assert fs_row["attributes"]["task"] == "first_speaker_speech_to_text"
+
+    # 3) Footprint env override (positive int).
+    custom = pn.probe_units(make_config({
+        "POLYASR_FIRST_SPEAKER_COLOAD": "1",
+        "POLYASR_FIRST_SPEAKER_VRAM_BYTES": "12345000000",
+    }))
+    fs_custom = next(u for u in custom["units"] if u["kind"] == "asr_first_speaker")
+    assert fs_custom["footprint"] == {"vram_bytes": 12_345_000_000}
+
+    # 4) Explicit config units row still supported: config footprint and keys win.
+    explicit_cfg = make_config({"POLYASR_FIRST_SPEAKER_COLOAD": "1"})
+    explicit_cfg["units"].append({
+        "kind": "asr_first_speaker",
+        "footprint": {"vram_bytes": 9_000_000_000},
+        "attributes": {"asr_model": "config-wins-label"},
+    })
+    explicit = pn.probe_units(explicit_cfg)
+    fs_explicit = next(u for u in explicit["units"] if u["kind"] == "asr_first_speaker")
+    assert fs_explicit["footprint"] == {"vram_bytes": 9_000_000_000}
+    assert fs_explicit["attributes"]["asr_model"] == "config-wins-label"
+    assert fs_explicit["attributes"]["first_speaker"] is True
+
+    # Non-FS probe rows keep their exact {kind, attributes} shape.
+    raw = subprocess.run([sys.executable, str(ROOT / "harmony_units.py")],
+                         capture_output=True, text=True, check=True, timeout=30,
+                         env={**os.environ, "POLYASR_FIRST_SPEAKER": "0",
+                              "POLYASR_FIRST_SPEAKER_COLOAD": "1",
+                              "POLYASR_FIRST_SPEAKER_MODEL": str(fs_dir)})
+    for row in json.loads(raw.stdout):
+        if row["kind"] == "asr_first_speaker":
+            assert set(row) == {"kind", "attributes", "footprint"}
+        else:
+            assert set(row) == {"kind", "attributes"}
+
+    # Invalid/non-positive VRAM override falls back to platform default.
+    from harmony_units import fs_vram_bytes
+    assert fs_vram_bytes({"POLYASR_FIRST_SPEAKER_VRAM_BYTES": "0"}, "linux") == 8_000_000_000
+    assert fs_vram_bytes({"POLYASR_FIRST_SPEAKER_VRAM_BYTES": "-5"}, "linux") == 8_000_000_000
+    assert fs_vram_bytes({"POLYASR_FIRST_SPEAKER_VRAM_BYTES": "abc"}, "darwin") == 5_000_000_000
+    assert fs_vram_bytes({}, "darwin") == 5_000_000_000
 
 
 def test_resolve_request_unit_precedence_and_privacy():

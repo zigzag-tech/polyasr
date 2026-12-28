@@ -337,7 +337,18 @@ off. Dedicated `POLYASR_FIRST_SPEAKER=1` ignores the coload flag and still expos
 | `POLYASR_FIRST_SPEAKER_COLOAD` | `0` | `1` registers `asr_first_speaker` beside `asr` in `_UNITS` (requires `POLYASR_COLOAD` not explicitly `"0"`). |
 | `POLYASR_FIRST_SPEAKER_MODEL` | dedicated MLX: `POLYASR_MODEL` | Merged first-speaker model directory. Also accepts bare `FIRST_SPEAKER_MODEL` (checked first on CUDA/coload). Required non-empty for coload: server refuses to start without it (and without an existing directory when not fake). |
 | `FIRST_SPEAKER_MODEL` | unset | Legacy fallback env name for the FS model directory. |
-| `POLYASR_FIRST_SPEAKER_GPU_MEMORY_UTILIZATION` | unset (uses `r2t2.gpu_memory_utilization`, `0.30`) | Optional float override of `r2t2.gpu_memory_utilization` in a copied settings dict for the co-resident FS vLLM load only. |
+| `POLYASR_FIRST_SPEAKER_GPU_MEMORY_UTILIZATION` | unset (uses `r2t2.gpu_memory_utilization`, `0.30`) | Optional float override of `r2t2.gpu_memory_utilization` in a copied settings dict for the co-resident FS vLLM load only (CUDA). |
+| `POLYASR_FIRST_SPEAKER_VRAM_BYTES` | `8000000000` CUDA / `5000000000` macOS | Optional positive integer byte count for the FS probe row's `footprint.vram_bytes` (invalid or non-positive values fall back to the default). |
+| `POLYASR_FIRST_SPEAKER_STRIP_WAIT_MARKS` | unset | Optional `"1"`/`"0"` override for stripping R2T2 `|` wait marks on MLX `asr_first_speaker` decodes. Default: `model_family(fs_model_path)` `confucius4-r2t2` strips and `qwen3-asr` keeps; unknown family falls back to `ASR_BACKEND_NAME == "r2t2-mlx"`. |
+
+For a livestack `process_node` worker (`node-8766.json`), setting `POLYASR_FIRST_SPEAKER_COLOAD=1`
+and `POLYASR_FIRST_SPEAKER_MODEL` in the node's `env` (with `POLYASR_COLOAD` unset or `"1"`) is enough
+for `units_probe` (`harmony_units.py`) to expose `asr_first_speaker` on the facade without editing
+`units`: the `asr_first_speaker` probe row is the only row that also carries a top-level
+`"footprint": {"vram_bytes": ...}`, and `process_node.probe_units` auto-adds provider-declared rows
+that carry `kind`, `attributes` and `footprint` (non-FS probe rows keep their `{kind, attributes}`
+shape). An explicit `asr_first_speaker` row in `config.units` remains supported and its `footprint`
+and `attributes` override the probe's values.
 
 Selecting the unit on a coload server:
 
@@ -363,7 +374,7 @@ model; each R2T2 vLLM instance defaults to `gpu_memory_utilization: 0.30` of tot
 `POLYASR_COLOAD=1` (default) so alternating ordinary and FS sessions never evict and reload each other
 (startup fails fast if `POLYASR_COLOAD` is explicitly `"0"`), and size the `asr_first_speaker` `footprint`
 in the process node `units` config accordingly. On MLX, keep-warm and streaming self-heal probe/reload only
-the default `ASR_UNIT` (`request_evict(ASR_UNIT)` on unit reload), never evicting the co-resident FS session.
+the default `ASR_UNIT` (`manager.recover(ASR_UNIT)` on unit reload), never evicting the co-resident FS session.
 
 ## Session Logs
 
