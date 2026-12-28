@@ -244,6 +244,9 @@ class AsrService implements VoiceEngine {
   }
   /// When the current batch recovery must be over, whatever it has managed.
   DateTime? _batchDeadline;
+  Duration? _debugBatchBudget;
+  Duration get _effectiveBatchBudget =>
+      _debugBatchBudget ?? _batchRecoveryBudget;
   int _streamGeneration = 0;
   Timer? _recoveryDeadlineTimer;
   String? _protocolSessionId;
@@ -451,6 +454,10 @@ class AsrService implements VoiceEngine {
 
   @visibleForTesting
   Future<void> debugDisposeSpoolForTest() => _disposeSpool();
+
+  @visibleForTesting
+  set debugBatchRecoveryBudgetForTest(Duration value) =>
+      _debugBatchBudget = value;
 
   @visibleForTesting
   void debugSetRecordingForTest(bool value) {
@@ -1377,7 +1384,7 @@ class AsrService implements VoiceEngine {
     _recoveryDeadlineTimer = null;
     _awaitingFinal = false;
     final failedEp = _currentEndpoint;
-    _batchDeadline = DateTime.now().add(_batchRecoveryBudget);
+    _batchDeadline = DateTime.now().add(_effectiveBatchBudget);
     _telemetry('warn', 'asr.capture', 'batch_recovery_owned', {
       'reason': reason,
       'session_id': session.sessionId,
@@ -1399,8 +1406,16 @@ class AsrService implements VoiceEngine {
     await _closeWebSocketQuietly();
     final startedAt = DateTime.now();
     String? text;
+    final deadline = _batchDeadline;
+    final left = deadline?.difference(DateTime.now()) ?? _effectiveBatchBudget;
+    final base = left > Duration.zero ? left : Duration.zero;
+    final backstop = base + const Duration(seconds: 8);
     try {
-      text = await _batchWithServiceRetries(session, failedEp);
+      text = await _batchWithServiceRetries(session, failedEp).timeout(
+        backstop,
+        onTimeout: () => throw TimeoutException(
+            'batch recovery exceeded ${backstop.inMilliseconds}ms backstop'),
+      );
     } catch (e) {
       _batchAttemptFailed = true;
       _batchFailure.add(failedEp?.id, '${e.runtimeType}: $e');
@@ -1443,7 +1458,14 @@ class AsrService implements VoiceEngine {
       'last_partial_chars': _lastPartialText.length,
       'audio_ms': _bufferedAudioDurationMs,
     });
-    await _saveAudio();
+    try {
+      await _saveAudio().timeout(const Duration(seconds: 10));
+    } catch (e) {
+      _telemetry('warn', 'asr.capture', 'save_audio_failed', {
+        'session_id': session.sessionId,
+        'error': e.toString(),
+      });
+    }
     onBlocked?.call(reason);
   }
 

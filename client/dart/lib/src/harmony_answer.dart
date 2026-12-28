@@ -198,10 +198,12 @@ extension _HarmonyAnswers on AsrService {
   /// Batch recovery of the held capture, retried while the service answers
   /// `unavailable` (reachable, no engine yet) instead of ending the dictation
   /// `recognition_blocked` with audio nobody resends. Bounded by
-  /// [_HarmonyTrack.maxBatchRetries]; each pass gets the full batch budget.
-  /// Any other failure ends it as before, with the spool kept.
+  /// [_HarmonyTrack.maxBatchRetries]; all passes share the dictation's one
+  /// batch deadline and never sleep past it. Any other failure ends it as
+  /// before, with the spool kept.
   Future<String?> _batchWithServiceRetries(
       DictationSession session, AsrEndpoint? failedEp) async {
+    final deadline = _batchDeadline;
     for (var attempt = 0;; attempt++) {
       _harmony.batchRefusal = null;
       final text = await _httpFallbackTranscribe(deprioritize: failedEp);
@@ -219,6 +221,14 @@ extension _HarmonyAnswers on AsrService {
         return text;
       }
       final delay = harmonyRetryDelay(refusal > 0 ? refusal : null, attempt);
+      if (deadline != null && !DateTime.now().add(delay).isBefore(deadline)) {
+        _telemetry('warn', 'asr.batch', 'service_retries_spent', {
+          'session_id': session.sessionId,
+          'retries': attempt,
+          'reason': 'deadline_would_be_exceeded',
+        });
+        return text;
+      }
       _setEngineState(AsrEngineState(AsrEngineAnswer.unavailable,
           retryAt: DateTime.now().add(delay)));
       _telemetry('info', 'asr.batch', 'service_retry_scheduled', {
@@ -229,7 +239,6 @@ extension _HarmonyAnswers on AsrService {
       });
       await Future<void>.delayed(delay);
       if (!identical(_session, session)) return null;
-      _batchDeadline = DateTime.now().add(AsrService._batchRecoveryBudget);
     }
   }
 
