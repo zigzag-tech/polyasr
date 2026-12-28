@@ -55,14 +55,83 @@ UNIT_ATTRIBUTES["asr"] = {
     "asr_model": _MODEL,
     "asr_family": model_family(_MODEL),
 }
+def env_flag(env, name: str, default: bool = False) -> bool:
+    raw = env.get(f"POLYASR_{name}") or env.get(f"ASR_{name}")
+    if raw is None or raw == "":
+        return default
+    return raw.lower() not in ("0", "false", "no")
+
+
+def first_speaker_coload_enabled(env=None) -> bool:
+    return env_flag(os.environ if env is None else env, "FIRST_SPEAKER_COLOAD", False)
+
+
+def resolve_fs_model_path(*, dedicated: bool = False, darwin: bool = False, env=None) -> str:
+    env = os.environ if env is None else env
+    explicit = (env.get("FIRST_SPEAKER_MODEL") or env.get("POLYASR_FIRST_SPEAKER_MODEL")
+                or env.get("ASR_FIRST_SPEAKER_MODEL") or "").strip()
+    if explicit:
+        return explicit
+    if dedicated and darwin:
+        return (env.get("POLYASR_MODEL") or env.get("ASR_MODEL") or "").strip()
+    return ""
+
+
+def validate_coload_startup(*, dedicated: bool = False, fake: bool = False, env=None) -> bool:
+    """Validate co-unit startup env; returns whether FS coload is active."""
+    env = os.environ if env is None else env
+    active = first_speaker_coload_enabled(env) and not dedicated
+    if not active:
+        return False
+    raw_coload = env.get("POLYASR_COLOAD") or env.get("ASR_COLOAD")
+    if raw_coload is not None and raw_coload.lower() in ("0", "false", "no"):
+        raise RuntimeError(
+            "POLYASR_FIRST_SPEAKER_COLOAD=1 requires POLYASR_COLOAD=1: "
+            "alternating sessions would otherwise evict and reload both models"
+        )
+    path = resolve_fs_model_path(dedicated=False, env=env)
+    if not path:
+        raise RuntimeError(
+            "POLYASR_FIRST_SPEAKER_COLOAD=1 requires a non-empty "
+            "POLYASR_FIRST_SPEAKER_MODEL or FIRST_SPEAKER_MODEL path"
+        )
+    if not fake and not Path(path).is_dir():
+        raise RuntimeError(f"first-speaker model directory does not exist: {path}")
+    return True
+
+
+class UnknownUnitError(ValueError):
+    def __init__(self, unit):
+        self.unit = unit
+        super().__init__(f"unknown or unavailable ASR unit: {unit!r}")
+
+
+def resolve_request_unit(*, msg_unit=None, header_unit=None, query_unit=None,
+                         first_speaker=False, stored_unit=None,
+                         available_units, default_unit) -> str:
+    explicit = msg_unit or header_unit or query_unit
+    if not explicit and first_speaker:
+        explicit = FIRST_SPEAKER_UNIT
+    candidate = explicit or stored_unit or default_unit
+    if candidate not in ("asr", FIRST_SPEAKER_UNIT) or candidate not in available_units:
+        raise UnknownUnitError(candidate)
+    return candidate
+
+
+_FS_MODEL = resolve_fs_model_path() or "confucius4-r2t2-first-speaker"
 UNIT_ATTRIBUTES[FIRST_SPEAKER_UNIT] = {
     **UNIT_ATTRIBUTES["asr"],
+    "asr_model": _FS_MODEL,
+    "asr_family": model_family(_FS_MODEL),
     "task": "first_speaker_speech_to_text",
     "first_speaker": True,
 }
 
-_FIRST_SPEAKER = os.environ.get("POLYASR_FIRST_SPEAKER", "0").lower() not in ("0", "false", "no")  # as server._envflag
+_FIRST_SPEAKER = env_flag(os.environ, "FIRST_SPEAKER", False)
+_COLOAD_FS = first_speaker_coload_enabled(os.environ)
 
 if __name__ == "__main__":
-    print(json.dumps([{"kind": k, "attributes": v} for k, v in UNIT_ATTRIBUTES.items()
-                      if (k == FIRST_SPEAKER_UNIT) == _FIRST_SPEAKER]))
+    kinds = [k for k in UNIT_ATTRIBUTES
+             if (k == FIRST_SPEAKER_UNIT) == _FIRST_SPEAKER
+             or (_COLOAD_FS and not _FIRST_SPEAKER)]
+    print(json.dumps([{"kind": k, "attributes": UNIT_ATTRIBUTES[k]} for k in kinds]))

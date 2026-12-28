@@ -44,6 +44,25 @@ def test_a_first_speaker_server_offers_only_its_own_unit():
     # `task` differs too: a need for ordinary speech_to_text must not match it.
     assert only["asr_first_speaker"]["first_speaker"] is True
     assert only["asr_first_speaker"]["task"] != "speech_to_text"
+    assert only["asr_first_speaker"]["asr_model"] != rows("0")["asr"]["asr_model"]
+
+
+def test_coload_probe_offers_both_asr_units_with_distinct_models(tmp_path):
+    import os
+    here = Path(__file__).resolve().parent
+    fs_dir = tmp_path / "confucius4-r2t2-first-speaker"
+    fs_dir.mkdir()
+    env = {**os.environ, "POLYASR_FIRST_SPEAKER": "0",
+           "POLYASR_FIRST_SPEAKER_COLOAD": "1",
+           "POLYASR_FIRST_SPEAKER_MODEL": str(fs_dir)}
+    env.pop("FIRST_SPEAKER_MODEL", None)
+    out = subprocess.run([sys.executable, str(here / "harmony_units.py")], capture_output=True,
+                         text=True, check=True, env=env, timeout=30).stdout
+    rows = {r["kind"]: r["attributes"] for r in json.loads(out)}
+    assert set(rows) == {"asr", "asr_first_speaker", "align", "diarize"}
+    assert rows["asr_first_speaker"]["asr_model"] == str(fs_dir)
+    assert rows["asr_first_speaker"]["asr_model"] != rows["asr"]["asr_model"]
+    assert rows["asr_first_speaker"]["first_speaker"] is True
 
 
 def test_cuda_alignment_reserves_space_for_both_models():
