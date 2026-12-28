@@ -319,7 +319,62 @@ Run it as its own service beside the ordinary one: it registers with Harmony as 
 sent to it (a meeting would lose everyone but the first speaker). A router whose callers are all
 dictation asks for it with livestack's `HARMONY_ROUTER_DICTATION_KINDS_FIRST=polyasr_first_speaker`.
 On the CUDA server `POLYASR_FIRST_SPEAKER_MODEL` is the merged model's directory, and native streaming
-is off: the model is trained on whole pieces.
+is off: the model is trained on whole pieces. On MLX the model defaults to `POLYASR_MODEL` and can also
+be set with `POLYASR_FIRST_SPEAKER_MODEL`.
+
+**First-speaker co-unit** (`POLYASR_FIRST_SPEAKER_COLOAD=1`, off by default, both servers) hosts the
+first-speaker model as an extra managed unit `asr_first_speaker` inside an ordinary `polyasr` process,
+alongside ordinary `asr` (and `align` / `diarize`). Unlike dedicated `POLYASR_FIRST_SPEAKER=1`, the node
+stays kind `polyasr`, `ASR_UNIT` stays `"asr"`, `inventory["asr"]` describes the ordinary model, and unit
+selection happens **per WebSocket session or per batch HTTP request** — global decode state is never
+flipped, so concurrent ordinary and first-speaker sessions do not interfere. First-speaker session decode
+is chosen by the unit name (`session.unit == "asr_first_speaker"`), never by the process-global flag:
+no speaker embedding gate, all audio decoded, later pieces decoded behind the opening, native streaming
+off. Dedicated `POLYASR_FIRST_SPEAKER=1` ignores the coload flag and still exposes only `asr_first_speaker`.
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `POLYASR_FIRST_SPEAKER_COLOAD` | `0` | `1` registers `asr_first_speaker` beside `asr` in `_UNITS` (requires `POLYASR_COLOAD` not explicitly `"0"`). |
+| `POLYASR_FIRST_SPEAKER_MODEL` | dedicated MLX: `POLYASR_MODEL` | Merged first-speaker model directory. Also accepts bare `FIRST_SPEAKER_MODEL` (checked first on CUDA/coload). Required non-empty for coload: server refuses to start without it (and without an existing directory when not fake). |
+| `FIRST_SPEAKER_MODEL` | unset | Legacy fallback env name for the FS model directory. |
+| `POLYASR_FIRST_SPEAKER_GPU_MEMORY_UTILIZATION` | unset (uses `r2t2.gpu_memory_utilization`, `0.30`) | Optional float override of `r2t2.gpu_memory_utilization` in a copied settings dict for the co-resident FS vLLM load only (CUDA). |
+| `POLYASR_FIRST_SPEAKER_VRAM_BYTES` | `8000000000` CUDA / `5000000000` macOS | Optional positive integer byte count for the FS probe row's `footprint.vram_bytes` (invalid or non-positive values fall back to the default). |
+| `POLYASR_FIRST_SPEAKER_STRIP_WAIT_MARKS` | unset | Optional `"1"`/`"0"` override for stripping R2T2 `|` wait marks on MLX `asr_first_speaker` decodes. Default: `model_family(fs_model_path)` `confucius4-r2t2` strips and `qwen3-asr` keeps; unknown family falls back to `ASR_BACKEND_NAME == "r2t2-mlx"`. |
+
+For a livestack `process_node` worker (`node-8766.json`), setting `POLYASR_FIRST_SPEAKER_COLOAD=1`
+and `POLYASR_FIRST_SPEAKER_MODEL` in the node's `env` (with `POLYASR_COLOAD` unset or `"1"`) is enough
+for `units_probe` (`harmony_units.py`) to expose `asr_first_speaker` on the facade without editing
+`units`: the `asr_first_speaker` probe row is the only row that also carries a top-level
+`"footprint": {"vram_bytes": ...}`, and `process_node.probe_units` auto-adds provider-declared rows
+that carry `kind`, `attributes` and `footprint` (non-FS probe rows keep their `{kind, attributes}`
+shape). An explicit `asr_first_speaker` row in `config.units` remains supported and its `footprint`
+and `attributes` override the probe's values.
+
+Selecting the unit on a coload server:
+
+- `WS /ws/transcribe`: `start` / `resume` JSON `"unit"` > `X-Harmony-Unit` header > `?unit=` query param >
+  default `ASR_UNIT`. `start` JSON `"first_speaker": true` also maps to `asr_first_speaker` when `"unit"`
+  is absent. A `resume` that omits `unit` (and header/query) continues on the stored session's unit.
+  `resume` (or `start` on an existing sessionId) with an explicit unit that differs from the session's
+  unit is rejected (`resume unit does not match the original session`).
+- `POST /v1/audio/transcriptions`: `X-Harmony-Unit` header or `?unit=` query parameter (multipart fields
+  are untouched) > `ASR_UNIT`.
+
+**Privacy invariant:** a requested unit must be in `_UNITS` and be either `"asr"` or `"asr_first_speaker"`.
+An unknown unit, or `asr_first_speaker` requested on a server without coload (or dedicated-only config that
+lacks that key), fails explicitly and **never falls back to ordinary weights**: WS replies
+`{"type":"error","error":"bad_request","reason":"unknown_unit","sessionId":...}` and closes with code `1008`;
+batch HTTP returns `400` with `detail: {"error":"unknown_unit","unit":...}`. An ordinary backend activation
+failure (`failed_activation`) also refuses ordinary unit sessions but does not block `asr_first_speaker`
+requests, which load and decode on their own backend.
+
+**VRAM and residency:** coload keeps two model footprints resident at once (ordinary `asr` plus the FS
+model; each R2T2 vLLM instance defaults to `gpu_memory_utilization: 0.30` of total GPU memory). Leave
+`POLYASR_FIRST_SPEAKER_COLOAD` off on GPUs without free VRAM for the second footprint, keep
+`POLYASR_COLOAD=1` (default) so alternating ordinary and FS sessions never evict and reload each other
+(startup fails fast if `POLYASR_COLOAD` is explicitly `"0"`), and size the `asr_first_speaker` `footprint`
+in the process node `units` config accordingly. On MLX, keep-warm and streaming self-heal probe/reload only
+the default `ASR_UNIT` (`manager.recover(ASR_UNIT)` on unit reload), never evicting the co-resident FS session.
 
 ## Session Logs
 

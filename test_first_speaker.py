@@ -28,24 +28,27 @@ def dictate(monkeypatch, first_speaker_mode, decode, seconds=(9, 9, 3)):
     """Speak the given stretches with a pause between, then stop. Returns (decode calls, final text)."""
     calls = []
 
-    async def fake(buf, context="", opening=None):
+    async def fake(buf, context="", opening=None, unit=None):
         calls.append((len(buf) / SEC, opening))
         return decode(len(calls), len(buf) / SEC, opening)
 
     def embedding(*a, **k):
         assert not first_speaker_mode, "the speaker gate must not run in first-speaker mode"
 
-    monkeypatch.setattr(server, "FIRST_SPEAKER", first_speaker_mode)
+    # Decode behaviour is per-session unit now, not the process-global FIRST_SPEAKER flag.
+    monkeypatch.setitem(server._UNITS, server.FIRST_SPEAKER_UNIT,
+                        server._UNITS.get(server.FIRST_SPEAKER_UNIT) or object())
     monkeypatch.setattr(server, "ASR_PARTIALS_ENABLED", False)
     monkeypatch.setattr(server, "ASR_NATIVE_STREAMING", False, raising=False)
     monkeypatch.setattr(server, "_transcribe_buffer", fake)
     monkeypatch.setattr(server, "compute_embedding", embedding)
     monkeypatch.setattr(server, "vad_speech_prob", lambda pcm, _: 1.0 if any(pcm) else 0.0)
+    unit = server.FIRST_SPEAKER_UNIT if first_speaker_mode else server.ASR_UNIT
     sid = f"fs-{time.monotonic_ns()}"
     with TestClient(server.app) as c, c.websocket_connect("/ws/transcribe") as ws:
         calls.clear()
         ws.send_json(dict(type="start", protocol=server.ASR_PROTOCOL_VERSION, control=2, sessionId=sid,
-                          sampleRate=16000, channels=1, encoding="pcm16le"))
+                          unit=unit, sampleRate=16000, channels=1, encoding="pcm16le"))
         ws.receive_json()
         seq = 0
         for s in seconds:

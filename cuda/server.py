@@ -42,7 +42,7 @@ from typing import Optional
 
 import numpy as np
 import uvicorn
-from fastapi import FastAPI, File, Form, Body, UploadFile, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, Body, Query, Request, UploadFile, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 # Shared poly* modules live in the repo root; this server runs from cuda/.
@@ -62,7 +62,11 @@ from asr_backends import load_backend  # noqa: E402
 from backend_config import BackendController, DEFAULTS, context_text  # noqa: E402
 from log_storage import prune_log_storage  # noqa: E402
 from asr_evidence import AsrEvidence, inventory as evidence_inventory  # noqa: E402
-from harmony_units import FIRST_SPEAKER_KIND, FIRST_SPEAKER_UNIT, UNIT_ATTRIBUTES  # noqa: E402
+from harmony_units import (  # noqa: E402
+    FIRST_SPEAKER_KIND, FIRST_SPEAKER_UNIT, UNIT_ATTRIBUTES, UnknownUnitError,
+    first_speaker_coload_enabled, model_family, resolve_fs_model_path,
+    resolve_request_unit, validate_coload_startup,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -200,6 +204,13 @@ SPEAKER_SIM_THRESHOLD = float(_env("SPEAKER_SIM_THRESHOLD", "0.50"))
 # alone decides whose words count: no speaker gate, and every piece after the
 # first is decoded behind the speaker's opening (first_speaker.py).
 FIRST_SPEAKER = _envflag("FIRST_SPEAKER", "0")
+# Co-unit mode hosts asr_first_speaker beside ordinary asr in one server process.
+FIRST_SPEAKER_COLOAD = first_speaker_coload_enabled(os.environ) and not FIRST_SPEAKER
+# The merged first-speaker model: a local directory, not a pinned hub revision.
+FIRST_SPEAKER_MODEL = resolve_fs_model_path(dedicated=FIRST_SPEAKER, env=os.environ)
+_fs_gpu_mem_env = os.environ.get("POLYASR_FIRST_SPEAKER_GPU_MEMORY_UTILIZATION", "").strip()
+FIRST_SPEAKER_GPU_MEMORY_UTILIZATION = float(_fs_gpu_mem_env) if _fs_gpu_mem_env else None
+validate_coload_startup(dedicated=FIRST_SPEAKER, fake=FAKE_TRANSCRIBE, env=os.environ)
 ASR_PROTOCOL_VERSION = 1
 ASR_FRAME_MAGIC = b"BASR"
 ASR_FRAME_HEADER_BYTES = 16
@@ -264,9 +275,10 @@ class AsrProtocolSession:
     processed twice by the same ASR server process.
     """
 
-    def __init__(self, session_id: str):
+    def __init__(self, session_id: str, unit: Optional[str] = None):
         now = time.monotonic()
         self.session_id = session_id
+        self.unit = unit or ASR_UNIT
         self.backend = _asr_settings()["backend"]
         self.context = ""
         self.created = now
@@ -445,16 +457,73 @@ def _torch_dtype():
     )
 
 
+_ordinary_backend_ref: dict = {"backend": None}
+_fs_backend_ref: dict = {"backend": None}
+
+
+def _check_fs_model_dir(model_path: str) -> None:
+    if not model_path:
+        raise RuntimeError(
+            "first-speaker unit requires a non-empty model path "
+            "(POLYASR_FIRST_SPEAKER_MODEL or FIRST_SPEAKER_MODEL)"
+        )
+    if not FAKE_TRANSCRIBE and not Path(model_path).is_dir():
+        raise RuntimeError(f"first-speaker model directory does not exist: {model_path}")
+
+
 def _load_asr_model():
-    """Loader for the streaming/batch ASR model (managed unit 'asr')."""
+    """Loader for the primary unit ASR_UNIT: FS model in dedicated FIRST_SPEAKER
+    mode, ordinary model otherwise (including coload)."""
     global _loaded_backend
     settings = _asr_settings()
+    path = FIRST_SPEAKER_MODEL if FIRST_SPEAKER else ""
+    if FIRST_SPEAKER:
+        _check_fs_model_dir(path)
     log.info("Loading ASR model %s on %s (%s, backend=%s) ...",
-             _model_name(), DEVICE, DTYPE, settings["backend"])
-    model = load_backend(settings, device=DEVICE, dtype=DTYPE, model_path=FIRST_SPEAKER_MODEL)
+             path or _model_name(), DEVICE, DTYPE, settings["backend"])
+    model = load_backend(settings, device=DEVICE, dtype=DTYPE, model_path=path)
+    _ordinary_backend_ref["backend"] = model
     _loaded_backend = model
     log.info("ASR model loaded successfully.")
     return model
+
+
+def _free_asr_backend():
+    global _loaded_backend
+    backend = _ordinary_backend_ref["backend"]
+    _ordinary_backend_ref["backend"] = None
+    try:
+        if backend is not None:
+            backend.close()
+    finally:
+        if _loaded_backend is backend:
+            _loaded_backend = None
+        free_cuda()
+
+
+def _load_fs_asr_model():
+    """Loader for the co-resident asr_first_speaker unit: never loads ordinary weights."""
+    _check_fs_model_dir(FIRST_SPEAKER_MODEL)
+    settings = _asr_settings()
+    if FIRST_SPEAKER_GPU_MEMORY_UTILIZATION is not None:
+        settings = {**settings, "r2t2": {**settings["r2t2"],
+                    "gpu_memory_utilization": FIRST_SPEAKER_GPU_MEMORY_UTILIZATION}}
+    log.info("Loading first-speaker ASR model %s on %s (%s) ...", FIRST_SPEAKER_MODEL, DEVICE, DTYPE)
+    model = load_backend(settings, device=DEVICE, dtype=DTYPE, model_path=FIRST_SPEAKER_MODEL)
+    _fs_backend_ref["backend"] = model
+    log.info("First-speaker ASR model loaded successfully.")
+    return model
+
+
+def _free_fs_asr_backend():
+    # Holds only its own backend reference: never closes ordinary _loaded_backend.
+    backend = _fs_backend_ref["backend"]
+    _fs_backend_ref["backend"] = None
+    try:
+        if backend is not None:
+            backend.close()
+    finally:
+        free_cuda()
 
 
 def _load_align_model():
@@ -523,23 +592,10 @@ if _asr_tier not in _RESIDENCY_TIERS:
     _asr_tier = "unpinned"
 _loaded_backend = None
 
-
-def _free_asr_backend():
-    global _loaded_backend
-    if _loaded_backend is not None:
-        try:
-            _loaded_backend.close()
-        finally:
-            _loaded_backend = None
-    free_cuda()
-
-
 # A first-speaker server is another kind of node with another unit name; see the
 # MLX server.py for why.
 ASR_UNIT = FIRST_SPEAKER_UNIT if FIRST_SPEAKER else "asr"
 NODE_KIND = FIRST_SPEAKER_KIND if FIRST_SPEAKER else "polyasr"
-# The merged first-speaker model: a local directory, not a pinned hub revision.
-FIRST_SPEAKER_MODEL = _env("FIRST_SPEAKER_MODEL", "") if FIRST_SPEAKER else ""
 _UNITS = {
     # footprint = VRAM bytes (weights + peak activation). Initial estimates from the
     # 2026-06-27 align OOM + /health; refine with livestack_node.measure_footprint().
@@ -551,15 +607,35 @@ if not FIRST_SPEAKER:
         "align": ManagedUnit("align", _load_align_model, free_cuda, attributes=UNIT_ATTRIBUTES["align"], footprint=8_000_000_000),
         "diarize": ManagedUnit("diarize", _load_diarize_model, free_cuda, attributes=UNIT_ATTRIBUTES["diarize"], footprint=2_500_000_000),
     }
+if FIRST_SPEAKER_COLOAD:
+    _fs_unit_attributes = {
+        **UNIT_ATTRIBUTES[FIRST_SPEAKER_UNIT],
+        "asr_model": FIRST_SPEAKER_MODEL or UNIT_ATTRIBUTES[FIRST_SPEAKER_UNIT]["asr_model"],
+        "asr_family": model_family(FIRST_SPEAKER_MODEL or UNIT_ATTRIBUTES[FIRST_SPEAKER_UNIT]["asr_model"]),
+    }
+    _UNITS[FIRST_SPEAKER_UNIT] = ManagedUnit(
+        FIRST_SPEAKER_UNIT, _load_fs_asr_model, _free_fs_asr_backend,
+        attributes=_fs_unit_attributes, footprint=8_000_000_000)
 manager = None      # polycore.ModelManager: inert below, replaced by _attach_livestack()
 residence = None    # LivestackCoordinator (None until _attach_livestack())
 
 
-def get_session():
-    """Return the resident ASR model, loading it (and evicting any other unit)
-    if needed. Resets the idle timer. Call only from the GPU executor thread or
+def get_session(unit: Optional[str] = None):
+    """Return the resident backend for `unit` (default ASR_UNIT), loading it if
+    needed. Resets the idle timer. Call only from the GPU executor thread or
     code already holding _transcribe_lock."""
-    return manager.ensure(ASR_UNIT)
+    target = unit or ASR_UNIT
+    return manager.ensure(ASR_UNIT) if target == ASR_UNIT else manager.ensure(target)
+
+
+def _is_fs_unit(unit: Optional[str]) -> bool:
+    return (unit or ASR_UNIT) == FIRST_SPEAKER_UNIT
+
+
+def _unit_call_kwargs(unit: Optional[str]) -> dict:
+    # Omit `unit` on default-unit calls so existing zero-arg/monkeypatched
+    # decoders and stream helpers keep their exact call signature.
+    return {} if unit in (None, ASR_UNIT) else {"unit": unit}
 
 
 def get_vad():
@@ -806,27 +882,29 @@ def rms_energy(pcm_data: bytes) -> float:
     return (sum(s * s for s in samples) / n_samples) ** 0.5
 
 
-def native_streaming_available() -> bool:
-    if FAKE_TRANSCRIBE or FIRST_SPEAKER:
+def native_streaming_available(unit: Optional[str] = None) -> bool:
+    if FAKE_TRANSCRIBE or FIRST_SPEAKER or _is_fs_unit(unit):
         return False        # a first-speaker model is trained on whole pieces
     with _transcribe_lock:
-        session = get_session()
+        session = get_session() if unit in (None, ASR_UNIT) else get_session(unit)
     return bool(getattr(session, "native_streaming", False))
 
 
-def init_native_stream(context: str):
+def init_native_stream(context: str, unit: Optional[str] = None):
     with _transcribe_lock:
-        session = get_session()
+        session = get_session() if unit in (None, ASR_UNIT) else get_session(unit)
         return session.init_stream(context)
 
 
-def _init_native_stream_sync(context: str):
-    if not native_streaming_available():
+def _init_native_stream_sync(context: str, unit: Optional[str] = None):
+    available = (native_streaming_available() if unit in (None, ASR_UNIT)
+                 else native_streaming_available(unit))
+    if not available:
         return None
-    return init_native_stream(context)
+    return init_native_stream(context) if unit in (None, ASR_UNIT) else init_native_stream(context, unit)
 
 
-async def init_native_stream_async(context: str):
+async def init_native_stream_async(context: str, unit: Optional[str] = None):
     """Run native availability check + init off the ASGI event loop thread.
 
     Both acquire `_transcribe_lock` synchronously, which would freeze every
@@ -834,10 +912,10 @@ async def init_native_stream_async(context: str):
     the lock. The decoder cursor holds incoming audio meanwhile.
     """
     loop = asyncio.get_event_loop()
-    return await loop.run_in_executor(None, _init_native_stream_sync, context)
+    return await loop.run_in_executor(None, _init_native_stream_sync, context, unit)
 
 
-async def feed_native_stream(state, pcm_data: bytes) -> str:
+async def feed_native_stream(state, pcm_data: bytes, unit: Optional[str] = None) -> str:
     if state is None or not pcm_data:
         return ""
     pcm = pcm_to_float32(pcm_data)
@@ -847,19 +925,21 @@ async def feed_native_stream(state, pcm_data: bytes) -> str:
 
     def run_feed():
         with _transcribe_lock:
-            return get_session().feed_stream(state, pcm)
+            session = get_session() if unit in (None, ASR_UNIT) else get_session(unit)
+            return session.feed_stream(state, pcm)
 
     return (await loop.run_in_executor(None, run_feed) or "").strip()
 
 
-async def finish_native_stream(state) -> str:
+async def finish_native_stream(state, unit: Optional[str] = None) -> str:
     if state is None:
         return ""
     loop = asyncio.get_event_loop()
 
     def run_finish():
         with _transcribe_lock:
-            return get_session().finish_stream(state)
+            session = get_session() if unit in (None, ASR_UNIT) else get_session(unit)
+            return session.finish_stream(state)
 
     return (await loop.run_in_executor(None, run_finish) or "").strip()
 
@@ -1102,23 +1182,43 @@ async def model_unload():
 # ---------------------------------------------------------------------------
 # HTTP batch endpoint
 # ---------------------------------------------------------------------------
+def _resolve_batch_unit(request: Request, unit_query: Optional[str]) -> str:
+    try:
+        return resolve_request_unit(
+            header_unit=request.headers.get("x-harmony-unit"),
+            query_unit=unit_query,
+            available_units=_UNITS.keys(),
+            default_unit=ASR_UNIT,
+        )
+    except UnknownUnitError:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "unknown_unit",
+                    "unit": unit_query or request.headers.get("x-harmony-unit")},
+        )
+
+
 @app.post("/v1/audio/transcriptions")
 async def transcribe(
+    request: Request,
     file: UploadFile = File(...),
     model: Optional[str] = Form(None),
     language: Optional[str] = Form(None),
     context: Optional[str] = Form(None),
     response_format: Optional[str] = Form("json"),
+    unit: Optional[str] = Query(None),
 ):
+    chosen_unit = _resolve_batch_unit(request, unit)
+    bypass_failed = chosen_unit == FIRST_SPEAKER_UNIT and not FIRST_SPEAKER
     try:
-        async with backend_controller.request():
+        async with backend_controller.request(bypass_failed_activation=bypass_failed):
             with _in_flight():
-                return await _transcribe_impl(file, model, language, context, response_format)
+                return await _transcribe_impl(file, model, language, context, response_format, unit=chosen_unit)
     except RuntimeError as exc:
         raise pub.PublicError(_controller_refusal_code(exc), detail=repr(exc), status=503) from exc
 
 
-async def _transcribe_impl(file, model, language, context, response_format):
+async def _transcribe_impl(file, model, language, context, response_format, unit: Optional[str] = None):
     t0 = time.monotonic()
     try:
         context = context_text(context, _asr_settings())
@@ -1166,7 +1266,8 @@ async def _transcribe_impl(file, model, language, context, response_format):
         loop = asyncio.get_event_loop()
         def run_transcribe():
             with _transcribe_lock:
-                return get_session().transcribe(**kwargs)
+                session = get_session() if unit in (None, ASR_UNIT) else get_session(unit)
+                return session.transcribe(**kwargs)
 
         result = await loop.run_in_executor(None, run_transcribe)
         text = _flatten_result_text(result)
@@ -1716,7 +1817,9 @@ def _process_staged_audio(staging, prev_window, gate_state):
 @app.websocket("/ws/transcribe")
 async def ws_transcribe(ws: WebSocket):
     try:
-        async with backend_controller.request():
+        # In coload mode an ordinary failed activation must not block FS sockets;
+        # start/resume re-checks failed_activation for ordinary unit sessions.
+        async with backend_controller.request(bypass_failed_activation=bool(FIRST_SPEAKER_COLOAD)):
             with _in_flight():
                 await _ws_transcribe_impl(ws)
     except RuntimeError as exc:
@@ -1797,6 +1900,10 @@ async def _ws_transcribe_impl(ws: WebSocket):
     # ASR context hint (distilled terminal vocabulary, etc.).  Received as
     # part of the required protocol start/resume message before audio frames.
     asr_context = ""
+    active_unit = ASR_UNIT
+
+    def current_unit() -> str:
+        return protocol_session.unit if protocol_session is not None else active_unit
 
     async def send_json(payload: dict) -> None:
         nonlocal evidence_first_partial, final_emitted, socket_gone
@@ -1839,9 +1946,11 @@ async def _ws_transcribe_impl(ws: WebSocket):
         )
         protocol_session.ledger = ledger
         protocol_session.opening = opening
+        protocol_session.unit = current_unit()
 
     def hydrate_from_protocol_session(sess: AsrProtocolSession) -> None:
-        nonlocal ledger
+        nonlocal ledger, active_unit
+        active_unit = sess.unit
         if sess.ledger is not None:
             ledger = sess.ledger
         nonlocal gated_audio, pending_audio, raw_audio, raw_partial_audio
@@ -2057,25 +2166,27 @@ async def _ws_transcribe_impl(ws: WebSocket):
             # a reissued stop re-decodes from there. Feeding a sealed R2T2
             # stream raises and would kill the connection.
             return
-        text = await feed_native_stream(native_stream_state, audio_bytes)
+        text = await feed_native_stream(native_stream_state, audio_bytes,
+                                        **_unit_call_kwargs(current_unit()))
         await emit_partial(text, len(raw_audio) / BYTES_PER_SEC)
 
     async def apply_events(events):
         nonlocal reference_embedding
+        is_fs = _is_fs_unit(current_unit())
         for ev in events:
             if ev[0] == 'silence':
                 ledger.note_silence(ev[1])
-                if FIRST_SPEAKER:
+                if is_fs:
                     # Every byte up to the button press is decoded. The VAD only
                     # picks where pieces end: it misses quiet first words.
                     pending_audio.extend(ev[2])
             elif ev[0] == 'lead':
-                if not FIRST_SPEAKER:     # there it is in already
+                if not is_fs:     # there it is in already
                     pending_audio.extend(ev[1])
                     gate_state['lead_bytes'] = len(ev[1])
             elif ev[0] == 'audio':
                 ledger.note_speech(len(ev[1]), replayed=ev[2])
-                if FIRST_SPEAKER and ev[2]:
+                if is_fs and ev[2]:
                     continue          # the attack window is in already
                 pending_audio.extend(ev[1])
                 partial_audio.extend(ev[1])
@@ -2097,7 +2208,7 @@ async def _ws_transcribe_impl(ws: WebSocket):
                 # Speaker check (off-thread — embedding takes ~30-50ms), on what
                 # the VAD heard as speech: the lead-in may be somebody else.
                 chunk_bytes = bytes(pending_audio)
-                embedding = None if FIRST_SPEAKER else await loop.run_in_executor(
+                embedding = None if is_fs else await loop.run_in_executor(
                     None, compute_embedding, chunk_bytes[lead:])
 
                 accept = True
@@ -2167,11 +2278,12 @@ async def _ws_transcribe_impl(ws: WebSocket):
 
     async def decode_piece(buf: bytes, start: int) -> Optional[str]:
         """Decode accepted audio that begins at byte `start`; in first-speaker
-        mode, a later piece is decoded behind the first one."""
-        after = opening if FIRST_SPEAKER and start > 0 else None
+        unit sessions, a later piece is decoded behind the first one."""
+        after = opening if _is_fs_unit(current_unit()) and start > 0 else None
         return await _transcribe_buffer(
             bytearray(buf), context=asr_context,
-            **({"opening": after} if after else {}))
+            **_unit_call_kwargs(current_unit()),
+            **({"opening": after} if after is not None else {}))
 
     async def transcribe_partial(buf: bytes, start: int = 0) -> str:
         """Transcribe the last N seconds of audio for live partials.
@@ -2234,7 +2346,7 @@ async def _ws_transcribe_impl(ws: WebSocket):
             return
         # A first-speaker model writes nothing for a piece where only others talk;
         # that piece is done. Everywhere else, and when inference failed:
-        if not text and not (FIRST_SPEAKER and start > 0 and heard is not None):
+        if not text and not (_is_fs_unit(current_unit()) and start > 0 and heard is not None):
             # An empty decode is not a decoded prefix. Advancing on it retires
             # audio that no transcript represents — a swallowed failure inside
             # `_transcribe_buffer` looks exactly like this — so leave the
@@ -2245,7 +2357,7 @@ async def _ws_transcribe_impl(ws: WebSocket):
                 "decode_ms": int((time.monotonic() - began) * 1000),
             })
             return
-        if FIRST_SPEAKER and start == 0:
+        if _is_fs_unit(current_unit()) and start == 0:
             opening = (segment, text)
         stable_bytes = upto
         stable_text = join_transcript(stable_text, text)
@@ -2332,8 +2444,9 @@ async def _ws_transcribe_impl(ws: WebSocket):
             tail_text = partial_decode[2]
         elif tail:
             tail_text = (
-                await (decode_piece(tail, stable_bytes) if FIRST_SPEAKER
-                       else _transcribe_chunked(tail, asr_context))
+                await (decode_piece(tail, stable_bytes) if _is_fs_unit(current_unit())
+                       else _transcribe_chunked(tail, asr_context,
+                                                **_unit_call_kwargs(current_unit())))
                 or ""
             ).strip()
         final_text = join_transcript(stable_text, tail_text)
@@ -2349,7 +2462,8 @@ async def _ws_transcribe_impl(ws: WebSocket):
         # `gated_audio` empty while `raw_audio` holds the whole utterance.
         if len(raw_audio) >= int(BYTES_PER_SEC * 0.3):
             final_text = (
-                await _transcribe_chunked(bytes(raw_audio), asr_context)
+                await _transcribe_chunked(bytes(raw_audio), asr_context,
+                                          **_unit_call_kwargs(current_unit()))
                 or ""
             ).strip()
             if final_text:
@@ -2585,11 +2699,59 @@ async def _ws_transcribe_impl(ws: WebSocket):
                         })
                         slog.event("protocol_error", {"reason": "missing_session_id"})
                         break
+                    _prune_protocol_sessions()
+                    prior_sess = _protocol_sessions.get(protocol_session_id)
+                    header_unit = ws.headers.get("x-harmony-unit")
+                    query_unit = ws.query_params.get("unit")
+                    try:
+                        resolved_unit = resolve_request_unit(
+                            msg_unit=msg.get("unit"),
+                            header_unit=header_unit,
+                            query_unit=query_unit,
+                            first_speaker=msg.get("first_speaker") is True,
+                            stored_unit=(prior_sess.unit
+                                         if msg_type == "resume" and prior_sess is not None
+                                         else None),
+                            available_units=_UNITS.keys(),
+                            default_unit=ASR_UNIT,
+                        )
+                    except UnknownUnitError:
+                        slog.event("protocol_error", {"reason": "unknown_unit"})
+                        await send_json({
+                            "type": "error",
+                            "error": "bad_request",
+                            "reason": "unknown_unit",
+                            "sessionId": protocol_session_id,
+                        })
+                        await ws.close(code=1008)
+                        return
+                    explicit_unit_given = bool(
+                        msg.get("unit") or header_unit or query_unit
+                        or msg.get("first_speaker"))
+                    if prior_sess is not None and (
+                        (msg_type == "resume" and explicit_unit_given
+                         and resolved_unit != prior_sess.unit)
+                        or (msg_type == "start" and resolved_unit != prior_sess.unit)
+                    ):
+                        await send_json({
+                            "type": "error",
+                            "error": ("resume unit does not match the original session"
+                                      if msg_type == "resume" else
+                                      "start unit does not match the original session"),
+                        })
+                        break
+                    if (resolved_unit == "asr" and not FIRST_SPEAKER
+                            and backend_controller.failed_activation):
+                        await send_json(pub.ws_error("unavailable", slog.session_id))
+                        await ws.close(code=1013)
+                        return
                     protocol_session = (
                         _new_protocol_session(protocol_session_id)
                         if msg_type == "start"
                         else _get_or_create_protocol_session(protocol_session_id)
                     )
+                    protocol_session.unit = resolved_unit
+                    active_unit = resolved_unit
                     hydrate_from_protocol_session(protocol_session)
                     try:
                         requested_context = (
@@ -2618,9 +2780,9 @@ async def _ws_transcribe_impl(ws: WebSocket):
                     if native_init_task is not None and not native_init_task.done():
                         native_init_task.cancel()
                     native_init_task = None
-                    if native_stream_state is None:
+                    if native_stream_state is None and not _is_fs_unit(active_unit):
                         native_init_task = asyncio.create_task(
-                            init_native_stream_async(asr_context))
+                            init_native_stream_async(asr_context, **_unit_call_kwargs(active_unit)))
                     slog.event("protocol_started", {
                         "session_id": protocol_session_id,
                         "resume": msg_type == "resume",
@@ -2758,13 +2920,15 @@ async def _ws_transcribe_impl(ws: WebSocket):
                             # stream cannot take the late audio, so decode what
                             # this session holds on a fresh one. One local decode
                             # instead of the client re-uploading everything.
-                            fresh_state = await init_native_stream_async(asr_context)
+                            fresh_state = await init_native_stream_async(
+                                asr_context, **_unit_call_kwargs(current_unit()))
                             if fresh_state is not None:
                                 native_stream_state = fresh_state
                                 slog.event("native_stream_redecode", {
                                     "audio_sec": len(raw_audio) / BYTES_PER_SEC})
                                 await feed_native_partial(bytes(raw_audio))
-                        final_text = await finish_native_stream(native_stream_state)
+                        final_text = await finish_native_stream(
+                            native_stream_state, **_unit_call_kwargs(current_unit()))
                         # The native decoder consumes every chunk it is fed, so
                         # what it read IS what arrived.
                         recognized_through = (
@@ -2773,7 +2937,9 @@ async def _ws_transcribe_impl(ws: WebSocket):
                         source = "native_stream"
                         if not final_text and len(raw_audio) >= int(BYTES_PER_SEC * 0.3):
                             final_text = (
-                                await _transcribe_chunked(bytes(raw_audio), asr_context)
+                                await _transcribe_chunked(
+                                    bytes(raw_audio), asr_context,
+                                    **_unit_call_kwargs(current_unit()))
                                 or ""
                             ).strip()
                             if final_text:
@@ -2835,7 +3001,7 @@ async def _ws_transcribe_impl(ws: WebSocket):
                         chunk_bytes = bytes(pending_audio)
                         accept = True
                         sim_val = None
-                        if reference_embedding is not None and not FIRST_SPEAKER:
+                        if reference_embedding is not None and not _is_fs_unit(current_unit()):
                             emb = await loop.run_in_executor(
                                 None, compute_embedding, chunk_bytes)
                             if emb is not None:
@@ -2931,7 +3097,8 @@ async def _ws_transcribe_impl(ws: WebSocket):
             log.exception("Session logger close failed")
 
 
-async def _transcribe_chunked(audio_bytes, context: str = "") -> str:
+async def _transcribe_chunked(audio_bytes, context: str = "",
+                              unit: Optional[str] = None) -> str:
     """Decode arbitrary-length PCM16 via `_transcribe_buffer` in bounded pieces.
 
     Non-streaming Qwen3-ASR silently returns '' (immediate EOS, no exception) when
@@ -2944,13 +3111,14 @@ async def _transcribe_chunked(audio_bytes, context: str = "") -> str:
     """
     if not audio_bytes:
         return ""
-    if FIRST_SPEAKER:
-        return await _transcribe_buffer(bytearray(audio_bytes), context=context) or ""
+    unit_kw = _unit_call_kwargs(unit)
+    if _is_fs_unit(unit):
+        return await _transcribe_buffer(bytearray(audio_bytes), context=context, **unit_kw) or ""
     step = int(max(1.0, float(STOP_DECODE_MAX_CHUNK_SEC)) * BYTES_PER_SEC)
     out = ""
     for off in range(0, len(audio_bytes), step):
         piece = bytes(audio_bytes[off:off + step])
-        piece_text = (await _transcribe_buffer(bytearray(piece), context=context) or "").strip()
+        piece_text = (await _transcribe_buffer(bytearray(piece), context=context, **unit_kw) or "").strip()
         if not piece_text and any(piece):
             log.warning("stop decode segment empty on non-silent audio (len=%.1fs); refusing false coverage",
                         len(piece) / BYTES_PER_SEC)
@@ -2960,7 +3128,8 @@ async def _transcribe_chunked(audio_bytes, context: str = "") -> str:
 
 
 async def _transcribe_buffer(audio_buffer: bytearray, context: str = "",
-                             opening: Optional[tuple] = None) -> Optional[str]:
+                             opening: Optional[tuple] = None,
+                             unit: Optional[str] = None) -> Optional[str]:
     """Transcribe the accumulated PCM16 buffer. None = inference failed, which
     is not the same as "" (heard, nothing to write). `opening` = (pcm, text) of
     the speaker's opening, for a first-speaker model decoding a piece that does
@@ -2981,13 +3150,17 @@ async def _transcribe_buffer(audio_buffer: bytearray, context: str = "",
         kwargs = {"audio": (wav, SAMPLE_RATE)}
         if context:
             kwargs["context"] = context
+        unit_name = unit or ASR_UNIT
+        is_fs = _is_fs_unit(unit_name)
+
         def run_transcribe():
             with _transcribe_lock:
-                if opening is not None:
+                sess = get_session() if unit_name == ASR_UNIT else get_session(unit_name)
+                if opening is not None and is_fs:
                     return SimpleNamespace(text=transcribe_after_opening_cuda(
-                        get_session().model, pcm_to_float32(opening[0]), opening[1],
+                        sess.model, pcm_to_float32(opening[0]), opening[1],
                         wav, context=context).split("|", 1)[0])
-                return get_session().transcribe(**kwargs)
+                return sess.transcribe(**kwargs)
 
         result = await loop.run_in_executor(None, run_transcribe)
         return _flatten_result_text(result)
