@@ -135,7 +135,7 @@ def test_unit_map_and_loader_freer_isolation(monkeypatch, tmp_path):
     real_units = mod._UNITS  # placeholder; drive ManagedUnit directly below
 
     # Drive the real ManagedUnit load/unload lifecycle through ModelManager.
-    from livestack_node import ModelManager
+    from yakgrid import ModelManager
     mgr = ModelManager({"asr": real_units["asr"],
                         "asr_first_speaker": real_units["asr_first_speaker"]},
                        idle_seconds=180, coload=True)
@@ -596,13 +596,7 @@ def test_mlx_coload_missing_model_path_fails_at_import(tmp_path):
 
 
 def test_probe_units_auto_adds_fs_unit_with_footprint_and_model(tmp_path):
-    import livestack_node
-    spec = importlib.util.spec_from_file_location(
-        "polyasr_livestack_process_node_test",
-        Path(livestack_node.__file__).resolve().parent / "process_node.py",
-    )
-    pn = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(pn)
+    from yakgrid.common import process_node as pn
 
     fs_dir = tmp_path / "confucius4-r2t2-first-speaker"
     fs_dir.mkdir()

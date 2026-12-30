@@ -110,7 +110,7 @@ polyasr is a passive Harmony node today: its identity-bearing surface is the
 asserted owner, and this process holds no inbound-header → admission path of
 its own. When a hub fronts this engine through an admitting surface, the
 engine forwards `X-Harmony-Owner` as the owner at that call, exactly as
-harmony-llm does (see `livestack/node-py/examples/harmony-llm/server.py`).
+harmony-llm does (see `yakgrid/python/examples/harmony-llm/server.py`).
 
 ## API
 
