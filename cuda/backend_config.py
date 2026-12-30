@@ -155,9 +155,11 @@ class BackendController:
         self.retry_delay = min(self.retry_delay * 2, RETRY_MAX_SECONDS)
 
     @asynccontextmanager
-    async def request(self):
+    async def request(self, *, bypass_failed_activation: bool = False):
+        # A co-resident first-speaker unit loads its own weights independently of
+        # the ordinary backend's failed activation; max_sessions still bounds it.
         async with self.gate:
-            if self.failed_activation:
+            if self.failed_activation and not bypass_failed_activation:
                 raise RuntimeError(f'ASR backend activation failed: {self.error}')
             if self.requests >= self.current['max_sessions']:
                 raise RuntimeError('ASR concurrent request limit reached')
