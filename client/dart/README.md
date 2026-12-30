@@ -1,17 +1,22 @@
 # asr_client
 
-Dart/Flutter client for [polyasr](../../README.md). Streams mic audio over WebSocket and surfaces partial/final transcriptions; falls back to the HTTP batch endpoint if the WebSocket drops.
+The canonical PolyASR Dart/Flutter streaming speech client, maintained in the PolyASR
+repository at `client/dart` (umbrella task 9.1). Consumers pin it by git commit; there is
+no separate vendored copy.
 
 ## Features
 
-- Mic capture at 16 kHz PCM16 mono via [`record`](https://pub.dev/packages/record)
-- WebSocket streaming to `/ws/transcribe` with partial + final callbacks
-- Bounded retry on WS disconnect (up to 2 retries, mic kept alive)
-- HTTP multipart fallback to `/v1/audio/transcriptions` if the WebSocket is dead at stop
-- Promotes the last partial to final if both fail (no silent data loss)
-- Linux: no-op (the `record` package lacks Linux support)
+- 16 kHz PCM16 mono capture through an injectable `RecorderPort` (production wrapper uses `record`)
+- Session-based WebSocket streaming (`kAsrProtocolV2`) with `start`/`resume`/`stop`, sequence acks and frontiers
+- On-disk audio spool for backlog and bounded retries across route failover (`mesh_route` git-pinned in `pubspec.yaml`)
+- HTTP batch recovery and exclusive single-final ownership (`FinalizationOwner`) so a final is delivered once or blocked visibly, never promoted from a stale partial
+- Unprompted mic-stop watchdog re-opens the recorder into the same dictation session
+- Route/endpoint probing with node token headers; `no_shipped_endpoints_test.dart` enforces no shipped production endpoints
 
-## Add to your app
+PolyTTS (speech synthesis) is independent: hosts select and run PolyTTS through their own
+TTS engine/client (`tts_client` / remote speech engine). This package has no TTS dependency.
+
+## Dependency
 
 ```yaml
 dependencies:
@@ -19,33 +24,20 @@ dependencies:
     git:
       url: git@github.com:zigzag-tech/polyasr.git
       path: client/dart
-      ref: main  # or a commit SHA for reproducible builds
+      ref: <commit sha on main>
 ```
 
-## Usage
+`mesh_route` is fetched from `git@github.com:zigzag-tech/meshlink.git` at the commit pinned
+in `pubspec.yaml` — consumers do not need a sibling `meshlink` checkout.
 
-```dart
-import 'package:asr_client/asr_client.dart';
+## Develop
 
-final asr = AsrService()
-  ..serverHost = '100.64.0.2'
-  ..serverPort = 8765
-  ..onPartial = (text) => print('partial: $text')
-  ..onFinal = (text) => print('final: $text')
-  ..onDone = () => print('done');
-
-// Start dictation
-await asr.startStreaming();
-
-// ...user speaks; partials stream in via onPartial...
-
-// Stop dictation — final arrives via onFinal
-await asr.stopStreaming();
-
-// Or cancel without waiting for a final
-await asr.cancelStreaming();
+```bash
+flutter pub get
+flutter analyze
+flutter test
 ```
 
-## Protocol
-
-See the main repo [README](../../README.md#endpoints) for the full `/ws/transcribe` and `/v1/audio/transcriptions` contracts.
+`test/fake_mobile_desktop_delivery_test.dart` runs the fake mobile and fake desktop device
+matrix (capture interruption, held-handshake backlog, drop-after-stop retry, cancellation
+during connect, single delivery).
