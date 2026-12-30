@@ -33,6 +33,7 @@ extension _Teardown on AsrService {
     _isRecording = false;
     _streamGeneration++;
     _awaitingFinal = false;
+    _session?.disposeTimers();
     _session = null;
     _recoveryDeadlineTimer?.cancel();
     _recoveryDeadlineTimer = null;

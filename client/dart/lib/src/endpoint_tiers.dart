@@ -31,6 +31,20 @@ extension _EndpointTiers on AsrService {
     return (ranked.firstOrNull ?? best).payload as AsrEndpoint;
   }
 
+  /// Best-first eligible routes only: never quarantined, never cooling.
+  /// The picker's `ranked` appends quarantined/cooling candidates at the tail
+  /// and `pickBest` just takes the head of that list — without this filter a
+  /// failover or backlog reissue reconnects onto a route we already demoted.
+  List<AsrEndpoint> _eligibleRanked({String? excludeKey}) {
+    final ex = excludeKey == null ? const <String>{} : {excludeKey};
+    final eligible = _picker.ranked(exclude: ex).where((c) =>
+        !_picker.isQuarantined(c.key) && !_picker.isCooling(c.key)).toList();
+    return orderForReachability(
+      _tiered(eligible).map((c) => c.payload as AsrEndpoint).toList(),
+      privateHostsRoutable: _privateHostsRoutable,
+    );
+  }
+
   /// What a probe cycle covers: the fallback tier only once no primary is usable.
   List<AsrEndpoint> _probeSet() {
     final all = _picker.candidates;

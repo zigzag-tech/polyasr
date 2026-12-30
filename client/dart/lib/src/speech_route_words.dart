@@ -2,6 +2,7 @@ import 'package:mesh_route/mesh_route.dart';
 
 import 'asr_endpoint.dart';
 import 'voice_engine.dart';
+import 'voice_language.dart';
 
 /// The one node name an ordinary account sees when the hub gave none.
 const String publicNodeName = 'Benchday node';
@@ -56,9 +57,9 @@ class SpeechRouteWords {
   }
 
   static String _word(MeshRouteKind kind, bool internals) => switch (kind) {
-        MeshRouteKind.direct => 'direct',
-        MeshRouteKind.webRtcP2p => internals ? 'p2p' : 'direct',
-        MeshRouteKind.regionalRelay => internals ? 'via relay' : 'via node',
-        MeshRouteKind.hubProxy => internals ? 'via hub' : 'via node',
+        MeshRouteKind.direct => voiceText('direct', '直连'),
+        MeshRouteKind.webRtcP2p => internals ? 'p2p' : voiceText('direct', '直连'),
+        MeshRouteKind.regionalRelay => internals ? 'via relay' : voiceText('via node', '经节点'),
+        MeshRouteKind.hubProxy => internals ? 'via hub' : voiceText('via node', '经节点'),
       };
 }

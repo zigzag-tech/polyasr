@@ -23,6 +23,16 @@ const Duration _credentialMustRefresh = Duration(seconds: 5);
 // refresh anything with less than this left, not only what already lapsed.
 const Duration _resumeMargin = Duration(minutes: 3);
 
+/// Node relay doors crossed 3 s on China TLS handshakes even when the server
+/// completed the 101 upgrade (observed at ~6 s); direct routes keep 3 s.
+@visibleForTesting
+Duration wsReadyTimeoutFor(AsrEndpoint? ep, int? rttMs) {
+  final floorMs = ep?.bearerToken != null ? 6000 : 3000;
+  if (rttMs == null) return Duration(milliseconds: floorMs);
+  return Duration(
+      milliseconds: (rttMs * 3).clamp(floorMs, floorMs > 6000 ? floorMs : 6000));
+}
+
 /// A `dart:io` WebSocket upgrade refused with 401/403 (its message names the status).
 bool _isAuthRefusal(Object e) =>
     RegExp(r'status code: (401|403)').hasMatch(e.toString());
@@ -133,7 +143,8 @@ extension _EndpointCredentials on AsrService {
       _publishRouteSnapshot();
       _wsChannel = _openTransport(e);
       try {
-        await _wsChannel!.ready.timeout(const Duration(seconds: 3));
+        await _wsChannel!.ready
+            .timeout(wsReadyTimeoutFor(e, _picker.rttMs(e.id)));
       } catch (_) {
         final failed = _wsChannel;
         _wsChannel = null;

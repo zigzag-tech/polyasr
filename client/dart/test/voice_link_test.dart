@@ -300,4 +300,21 @@ void main() {
   test('only this user can open the socket', () {
     expect(FileStat.statSync(path).modeString(), 'rw-------');
   });
+
+  test('draining refuses app recording starts and tracks active app work', () async {
+    final e = app('Benchday');
+    server.draining = true;
+    final startedWhileDraining = await e.startStreaming(context: 'tmux', savePath: '\${dir.path}/drain.wav');
+    expect(startedWhileDraining, isFalse);
+    expect(server.hasActiveWork, isFalse);
+
+    server.draining = false;
+    final ok = await e.startStreaming(context: 'tmux', savePath: '\${dir.path}/ok.wav');
+    expect(ok, isTrue);
+    expect(server.hasActiveWork, isTrue);
+    await e.cancelStreaming();
+    server.draining = true;
+    expect(server.hasActiveWork, isFalse);
+  });
+
 }

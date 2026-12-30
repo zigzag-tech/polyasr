@@ -39,6 +39,30 @@ extension _BatchTranscription on AsrService {
     return null;
   }
 
+  /// Batch recovery of the spool: eligible routes first (only falling back to
+  /// all ranked routes when every route is quarantined or cooling), per-endpoint
+  /// `unavailable` cooldowns and the shared `_batchDeadline`.
+  Future<String?> _httpFallbackTranscribe({AsrEndpoint? deprioritize}) async {
+    final spool = _spool;
+    if (spool == null || spool.spooledBytes == 0) return null;
+    final eligible = _eligibleRanked();
+    return postWavAcrossEndpoints(
+      spool: spool,
+      ranked: eligible.isNotEmpty ? eligible : _ranked(),
+      deprioritize: deprioritize,
+      deadline: _batchDeadline,
+      unavailableUntil: _session?.batchUnavailableUntil ?? const {},
+      post: (ep, wav, timeout) =>
+          _httpBatchOn(ep, wav, context: _context, timeout: timeout),
+      log: (m) => developer.log(m, name: 'AsrService'),
+      onBudgetSpent: (ep) => _telemetry('warn', 'asr.batch',
+          'recovery_budget_spent', {
+        'ep': ep.toString(),
+        'budget_ms': AsrService._batchRecoveryBudget.inMilliseconds,
+      }),
+    );
+  }
+
   /// Post one WAV and fold what it learned back into the picker.
   ///
   /// The request itself lives in `src/batch_post.dart`; what stays here is the
@@ -61,6 +85,7 @@ extension _BatchTranscription on AsrService {
     if (result.ok) {
       _currentEndpoint = ep;
       _recordEndpointSuccess(ep);
+      _session?.batchUnavailableUntil.remove(ep.id);
       _telemetry('info', 'asr.batch', 'http_batch_ok', {
         'ep': ep.toString(),
         'chars': result.text?.trim().length ?? 0,
@@ -95,8 +120,13 @@ extension _BatchTranscription on AsrService {
       _handleCapabilityRejected(ep, 'http_batch_status:${result.statusCode}');
     } else if (result.serviceUnavailable) {
       // Reachable; the service said no engine can serve yet. Not a path
-      // failure: recovery retries it (src/harmony_answer.dart).
-      _harmony.batchRefusal = result.retryAfterS ?? 0;
+      // failure: recovery retries it (src/harmony_answer.dart), skipping this
+      // endpoint until its cooldown expires while other endpoints stay fresh.
+      final retryS = result.retryAfterS;
+      final cooldownS = (retryS ?? 10).clamp(1, 30);
+      _harmony.batchRefusal = retryS ?? 10;
+      _session?.batchUnavailableUntil[ep.id] =
+          DateTime.now().add(Duration(seconds: cooldownS));
     } else {
       _recordAsrPathFailure(ep, 'http_batch_status:${result.statusCode}');
     }

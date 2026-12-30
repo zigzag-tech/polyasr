@@ -9,6 +9,8 @@ import '../asr_client.dart';
 /// a muted Windows capture endpoint delivered peak 1 on zz-lion.
 const int kSilentMicPeakThreshold = 8;
 
+String get kVoiceNoNetwork => voiceText('No network. Connect to Wi-Fi and try again.', '没有网络。请连接 Wi-Fi 后重试。');
+
 const _recoveryCodes = {
   'done_without_covered_final',
   'uncovered_final',
@@ -25,19 +27,30 @@ const _connectionCodes = {
   'handshake_failed',
 };
 
+/// A tap, by someone who expects press-once-and-talk: the key was let go before the microphone
+/// had delivered enough sound to hold a word. [listeningAtMs] is when its first audio came, null
+/// when none had. A longer hold without audio is a microphone problem, which has its own words.
+bool voiceKeyTapped({required int heldMs, int? listeningAtMs}) =>
+    heldMs < 1000 && (listeningAtMs == null || heldMs - listeningAtMs < 250);
+
 String _clip(String text, int max) => text.length <= max ? text : '${text.substring(0, max - 1)}…';
 
 bool _looksLikeCode(String why) => RegExp(r'^[a-z0-9]+(_[a-z0-9]+)+$').hasMatch(why);
 
 /// What the floating panel shows after `✕`. Never returns an internal code; full detail
-/// stays in `log.txt` and the hub outcome's `error`/`batchError`.
-String voiceFailureText(String why, {int? inputPeak, BatchRecoveryDiagnosis? batch}) {
+/// stays in `log.txt` and the hub outcome's `error`/`batchError`. [offline]: no network is up.
+String voiceFailureText(String why, {int? inputPeak, BatchRecoveryDiagnosis? batch, bool offline = false}) {
   if (why.startsWith('microphone:')) {
     final detail = why.substring('microphone:'.length).trim();
-    return detail.isEmpty ? 'Microphone could not start' : _clip('Microphone could not start: $detail', 110);
+    final failed = voiceText('Microphone could not start', '麦克风无法启动');
+    return detail.isEmpty ? failed : _clip('$failed${voiceText(': ', '：')}$detail', 110);
   }
-  if (why == 'the microphone did not start') return 'Microphone could not start';
-  if (why.startsWith('speech servers are still loading')) return 'Speech servers are still loading';
+  if (why == 'the microphone did not start') return voiceText('Microphone could not start', '麦克风无法启动');
+  if (why.startsWith('speech servers are still loading')) {
+    return voiceText('Speech servers are still loading', '语音服务器仍在加载');
+  }
+  if (why == 'the hub offered no speech server') return voiceText(why, '没有可用的语音服务器');
+  if (why == 'speech servers did not finish') return voiceText(why, '语音服务器没有完成识别');
 
   final peak = batch?.peak ?? inputPeak;
   final afterCapture = batch != null ||
@@ -45,13 +58,20 @@ String voiceFailureText(String why, {int? inputPeak, BatchRecoveryDiagnosis? bat
       _recoveryCodes.contains(why) ||
       _connectionCodes.contains(why);
   if (afterCapture && peak != null && peak <= kSilentMicPeakThreshold) {
-    return 'Microphone is muted or silent';
+    return voiceText('Microphone is muted or silent', '麦克风已静音或没有声音');
   }
 
-  if (why == 'no speech heard' || batch?.kind == 'empty') return 'No speech heard';
-  if (_connectionCodes.contains(why)) return 'Speech server connection failed — try again';
-  if (_recoveryCodes.contains(why)) return 'Speech server did not finish — try again';
-  if (_looksLikeCode(why)) return 'Dictation failed — try again';
+  // An empty batch is a server's answer, so that recording did get through.
+  if (offline && batch?.kind != 'empty' && (afterCapture || _looksLikeCode(why))) return kVoiceNoNetwork;
+
+  if (why == 'no speech heard' || batch?.kind == 'empty') return voiceText('No speech heard', '没有听到说话');
+  if (_connectionCodes.contains(why)) {
+    return voiceText('Speech server connection failed — try again', '语音服务器连接失败，请重试');
+  }
+  if (_recoveryCodes.contains(why)) {
+    return voiceText('Speech server did not finish — try again', '语音服务器没有完成识别，请重试');
+  }
+  if (_looksLikeCode(why)) return voiceText('Dictation failed — try again', '听写失败，请重试');
   return _clip(why, 110);
 }
 
@@ -60,6 +80,33 @@ Map<String, Object?> asrTelemetryLogFields(Map<String, Object?> ctx) => {
   for (final key in const ['ep', 'reason', 'rejection', 'batchKind', 'inputPeak', 'inputRms', 'status'])
     key: ?ctx[key],
 };
+
+const _voiceInfoTelemetryEvents = {
+  'http_batch_begin',
+  'http_batch_ok',
+  'service_retry_scheduled',
+};
+
+const _voiceInfoTelemetryKeys = [
+  'ep', 'status', 'attempt', 'retry', 'delay_ms', 'ms', 'chars',
+  'bytes', 'has_context', 'warming', 'refused', 'audio_ms', 'buffered_audio_ms', 'reason',
+];
+
+/// One content-free `asr` log entry, or null when this telemetry is not logged.
+///
+/// Non-info events keep the existing whitelist. Only whitelisted batch/retry
+/// progress info events pass, and those are filtered through a strict key list
+/// so a future context field (`text`, `partial`, `preview`, `context`) cannot
+/// leak words into `log.txt`. Matches `_logTelemetry` in `tool/voice_host.dart`.
+Map<String, Object?>? voiceAsrTelemetryLogEntry(
+    String level, String msg, Map<String, Object?> ctx) {
+  final infoWhitelisted = _voiceInfoTelemetryEvents.contains(msg);
+  if (level == 'info' && !infoWhitelisted) return null;
+  final fields = level == 'info'
+      ? {for (final k in _voiceInfoTelemetryKeys) k: ?ctx[k]}
+      : asrTelemetryLogFields(ctx);
+  return {'level': level, 'msg': msg, ...fields};
+}
 
 /// A stage string in the hub's `VALID_STAGES` set (`hub/src/asr-outcomes.ts`).
 String voiceOutcomeStage(String why, {required bool hadBatchRecovery, required int partials}) {

@@ -26,6 +26,8 @@
 /// by `specs/tla/DictationLifecycle.tla`.
 library;
 
+import 'dart:async';
+
 import 'voice_engine.dart';
 
 /// Local recorder lifecycle. Independent of any network state.
@@ -207,6 +209,25 @@ class DictationSession implements VoiceSession {
 
   /// Set once this dictation has left a route for its backlog; once is enough.
   bool backlogFailoverSpent = false;
+
+  /// Last time the server acknowledged audio progress (or session start ack).
+  DateTime? lastAckProgressAt;
+
+  /// When the current socket's `started`/`resumed` ack established the session.
+  DateTime? socketReadyAt;
+
+  /// One-shot re-check armed when unacked audio passed 4 s before the 8 s stall.
+  Timer? backlogRecheckTimer;
+
+  /// Per-endpoint service-unavailable cooldown deadlines for batch passes.
+  /// Bounded by the endpoint count; lives and dies with this session.
+  final Map<String, DateTime> batchUnavailableUntil = <String, DateTime>{};
+
+  /// Cancel bounded per-dictation timers when the session ends.
+  void disposeTimers() {
+    backlogRecheckTimer?.cancel();
+    backlogRecheckTimer = null;
+  }
 
   /// True once the spool refused a chunk (ceiling). The session then cannot
   /// claim coverage of audio it does not own.

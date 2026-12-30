@@ -38,6 +38,7 @@ export 'src/ports.dart'
         MicrophoneBusy,
         RecorderPort;
 export 'src/voice_desktop_diagnostics.dart';
+export 'src/voice_language.dart';
 export 'src/voice_engine.dart';
 export 'src/voice_outcome_reporter.dart';
 export 'src/wire_protocol.dart';
@@ -52,6 +53,7 @@ part 'src/teardown.dart';
 part 'src/harmony_answer.dart';
 part 'src/ws_failover.dart';
 part 'src/path_backlog.dart';
+part 'src/recovery_deadline.dart';
 
 /// Optional telemetry sink — the host app wires this to its logger so ASR
 /// picker/failover decisions are observable without coupling this package
@@ -141,6 +143,12 @@ class AsrService implements VoiceEngine {
   /// server streams partials, so silence means the streaming path is stalled
   /// and there is nothing to wait for.
   static const Duration _noPartialRecoveryDeadline = Duration(seconds: 5);
+
+  /// Maximum age of a socket's first `warming` frame for which further warming
+  /// heartbeats may re-arm the post-stop no-partial recovery window. Matches the
+  /// router's default cold-admission ceiling (45 s) so load progress extends a
+  /// wait without letting an endless warmer hold a stopped utterance forever.
+  static const Duration _maxWarmingRecoveryWindow = Duration(seconds: 45);
 
   static const int _pcmBytesPerSecond = 16000 * 2;
   static const int _noPartialFailoverMinBytes = _pcmBytesPerSecond * 3;
@@ -237,6 +245,9 @@ class AsrService implements VoiceEngine {
   }
   /// When the current batch recovery must be over, whatever it has managed.
   DateTime? _batchDeadline;
+  Duration? _debugBatchBudget;
+  Duration get _effectiveBatchBudget =>
+      _debugBatchBudget ?? _batchRecoveryBudget;
   int _streamGeneration = 0;
   Timer? _recoveryDeadlineTimer;
   String? _protocolSessionId;
@@ -446,6 +457,10 @@ class AsrService implements VoiceEngine {
   Future<void> debugDisposeSpoolForTest() => _disposeSpool();
 
   @visibleForTesting
+  set debugBatchRecoveryBudgetForTest(Duration value) =>
+      _debugBatchBudget = value;
+
+  @visibleForTesting
   void debugSetRecordingForTest(bool value) {
     _isRecording = value;
   }
@@ -465,6 +480,17 @@ class AsrService implements VoiceEngine {
 
   @visibleForTesting
   bool debugIsQuarantined(String id) => _picker.isQuarantined(id);
+
+  @visibleForTesting
+  void debugRecordPathFailureForTest(AsrEndpoint ep) =>
+      _recordAsrPathFailure(ep, 'test_quarantine');
+
+  @visibleForTesting
+  void debugNewHarmonySocketForTest() => _harmony.newSocket();
+
+  @visibleForTesting
+  bool get debugSocketHasWarmingForTest =>
+      _harmony.lastWarmingAt != null || _harmony.socketWarmingAt != null;
 
   AsrEngineState get engineState => _harmony.state;
   set onEngineState(void Function(AsrEngineState state)? listener) => _harmony.listener = listener;
@@ -1228,65 +1254,6 @@ class AsrService implements VoiceEngine {
     }
   }
 
-  /// A deadline that may escalate but may NOT commit.
-  ///
-  /// The removed behavior is the point: the old timer, on expiry, called
-  /// `onFinal` with `_lastPartialText`. That is how a dictation could arrive in
-  /// the pane missing its final words while the server was still working on
-  /// them. This timer only transfers finalization ownership to batch recovery —
-  /// which then has to prove coverage like everyone else.
-  void _armRecoveryDeadline(DictationSession session) {
-    _recoveryDeadlineTimer?.cancel();
-    var delay = _lastPartialText.isEmpty
-        ? _noPartialRecoveryDeadline
-        : _coverageRecoveryDeadline;
-    if (!_protocolReady) {
-      // Stop landed while the handshake was still in flight. The clock should
-      // start when the server can actually hear us, not when the user tapped.
-      delay += _stopHandshakeGrace;
-    }
-    final generation = _streamGeneration;
-    _recoveryDeadlineTimer =
-        Timer(delay, () => _onRecoveryDeadline(session, generation, delay));
-  }
-
-  /// Fire a test's deadline without waiting out the real one.
-  @visibleForTesting
-  void debugExpireRecoveryDeadlineForTest() {
-    final session = _session;
-    if (session == null) return;
-    _recoveryDeadlineTimer?.cancel();
-    _onRecoveryDeadline(session, _streamGeneration, Duration.zero);
-  }
-
-  void _onRecoveryDeadline(
-    DictationSession session,
-    int generation,
-    Duration delay,
-  ) {
-    _recoveryDeadlineTimer = null;
-    if (generation != _streamGeneration) return;
-    if (!identical(_session, session)) return;
-    if (session.isFinalized) return;
-    _telemetry('warn', 'asr.capture', 'coverage_deadline_expired', {
-      'session_id': session.sessionId,
-      'stop_id': session.stopId,
-      'waited_ms': delay.inMilliseconds,
-      'had_partial': _lastPartialText.isNotEmpty,
-      'ack_seq': _ackedAudioSeq,
-      'final_captured_seq': session.finalCapturedSeq,
-    });
-    final failedEp = _currentEndpoint;
-    if (failedEp != null) {
-      _recordAsrPathFailure(failedEp, 'ws_final_timeout');
-    }
-    // Try the CHEAP recovery first. Nothing arrived and the socket showed no
-    // error, which is the shape of a lost `final` frame — and the engine
-    // caches its stop result, so reissuing the same stop id usually costs a
-    // few hundred bytes instead of the whole recording.
-    unawaited(_reissueStopThenRecover(session, 'coverage_deadline'));
-  }
-
   /// One bounded attempt to resume the SAME finalization, then batch.
   ///
   /// The deadline path — nothing arrived, socket apparently fine — went
@@ -1298,6 +1265,10 @@ class AsrService implements VoiceEngine {
     DictationSession session,
     String reason,
   ) async {
+    // Reissue runs its own bounded `_stopReissueDeadline` wait and explicit
+    // batch handoff; an older timer must not fire underneath it.
+    _recoveryDeadlineTimer?.cancel();
+    _recoveryDeadlineTimer = null;
     if (_stopReissueAttempted || session.isFinalized) {
       if (!session.isFinalized) _enterBatchRecovery(reason);
       return;
@@ -1425,7 +1396,7 @@ class AsrService implements VoiceEngine {
     _recoveryDeadlineTimer = null;
     _awaitingFinal = false;
     final failedEp = _currentEndpoint;
-    _batchDeadline = DateTime.now().add(_batchRecoveryBudget);
+    _batchDeadline = DateTime.now().add(_effectiveBatchBudget);
     _telemetry('warn', 'asr.capture', 'batch_recovery_owned', {
       'reason': reason,
       'session_id': session.sessionId,
@@ -1447,8 +1418,16 @@ class AsrService implements VoiceEngine {
     await _closeWebSocketQuietly();
     final startedAt = DateTime.now();
     String? text;
+    final deadline = _batchDeadline;
+    final left = deadline?.difference(DateTime.now()) ?? _effectiveBatchBudget;
+    final base = left > Duration.zero ? left : Duration.zero;
+    final backstop = base + const Duration(seconds: 8);
     try {
-      text = await _batchWithServiceRetries(session, failedEp);
+      text = await _batchWithServiceRetries(session, failedEp).timeout(
+        backstop,
+        onTimeout: () => throw TimeoutException(
+            'batch recovery exceeded ${backstop.inMilliseconds}ms backstop'),
+      );
     } catch (e) {
       _batchAttemptFailed = true;
       _batchFailure.add(failedEp?.id, '${e.runtimeType}: $e');
@@ -1491,7 +1470,14 @@ class AsrService implements VoiceEngine {
       'last_partial_chars': _lastPartialText.length,
       'audio_ms': _bufferedAudioDurationMs,
     });
-    await _saveAudio();
+    try {
+      await _saveAudio().timeout(const Duration(seconds: 10));
+    } catch (e) {
+      _telemetry('warn', 'asr.capture', 'save_audio_failed', {
+        'session_id': session.sessionId,
+        'error': e.toString(),
+      });
+    }
     onBlocked?.call(reason);
   }
 
@@ -1601,6 +1587,7 @@ class AsrService implements VoiceEngine {
         // semantics for THIS session.
         final negotiated = _intField(data, 'control') ?? kAsrProtocolV1;
         final session = _session;
+        _noteAsrAckProgress(reset: true);
         if (session != null) {
           session.protocolVersion =
               negotiated.clamp(kAsrProtocolV1, kAsrProtocolV2);
@@ -1622,6 +1609,7 @@ class AsrService implements VoiceEngine {
         if (ackSeq != null && ackSeq > _ackedAudioSeq) {
           _ackedAudioSeq = ackSeq;
           _session?.ackedSeq = ackSeq;
+          _noteAsrAckProgress();
           _pumpPendingAudio();
         }
       } else if (type == 'stopExpired') {
@@ -1636,6 +1624,7 @@ class AsrService implements VoiceEngine {
         _enterBatchRecovery('stop_result_expired');
       } else if (type == 'partial' || data.containsKey('partial')) {
         final text = data['partial'] as String;
+        final hadPartialBefore = _lastPartialText.isNotEmpty;
         _lastPartialText = text;
         final partialSession = _session;
         if (partialSession != null) {
@@ -1645,6 +1634,14 @@ class AsrService implements VoiceEngine {
           }
         }
         _cancelNoPartialFailoverWatchdog();
+        // Words arrived after stop: the session now gets the full coverage
+        // budget from this first partial, not the leftover no-partial clock.
+        if (!hadPartialBefore &&
+            _awaitingFinal &&
+            partialSession != null &&
+            !partialSession.isFinalized) {
+          _armRecoveryDeadline(partialSession);
+        }
         // First PCM → first partial. Recorded independently of the picker EWMA
         // below, which is deliberately skipped after a failover; for a latency
         // regression we want the number even when the route changed.
@@ -1740,25 +1737,6 @@ class AsrService implements VoiceEngine {
   /// whole-recording copy is held in memory.
   Future<void> _saveAudio() => _recording.write(_spool, _savePath,
       log: (m) => developer.log(m, name: 'AsrService'));
-
-  Future<String?> _httpFallbackTranscribe({AsrEndpoint? deprioritize}) async {
-    final spool = _spool;
-    if (spool == null || spool.spooledBytes == 0) return null;
-    return postWavAcrossEndpoints(
-      spool: spool,
-      ranked: _ranked(),
-      deprioritize: deprioritize,
-      deadline: _batchDeadline,
-      post: (ep, wav, timeout) =>
-          _httpBatchOn(ep, wav, context: _context, timeout: timeout),
-      log: (m) => developer.log(m, name: 'AsrService'),
-      onBudgetSpent: (ep) => _telemetry('warn', 'asr.batch',
-          'recovery_budget_spent', {
-        'ep': ep.toString(),
-        'budget_ms': _batchRecoveryBudget.inMilliseconds,
-      }),
-    );
-  }
 
   /// Transcribe a previously captured WAV file. This is the durable outbox
   /// path: live streaming stays fastest when reachable, but saved audio can

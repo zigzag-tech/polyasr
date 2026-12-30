@@ -58,6 +58,10 @@ void main() {
       expect(m.nodes[0].baseUri.toString(), 'https://asia-willow.benchday.app:3389');
       expect(m.nodes[1].baseUri.toString(), 'https://na-harbor.benchday.app');
       expect(m.nodes[0].displayName, 'Willow');
+      final endpoints = asrEndpointsFromNodes(m, nowUtc: _now);
+      expect(endpoints.map((e) => e.wsUri.port), [3389, 443],
+          reason: 'wss default port must never read back as Dart sentinel 0');
+      expect(endpoints[1].wsUri.host, 'na-harbor.benchday.app');
     });
 
     test('a missing required field is named, not skipped', () {

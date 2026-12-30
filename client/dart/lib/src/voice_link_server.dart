@@ -18,6 +18,16 @@ class VoiceLinkServer {
   final _peers = <_Peer>{};
   List<AsrEndpoint> _endpoints = const [];
 
+  /// True while an update drains in-flight work: new app recording starts are
+  /// refused with `update_draining` (existing `ok:false, why` refusal shape).
+  bool draining = false;
+
+  /// Whether any connected app has an open microphone/stream or a start or
+  /// transcription still in flight.
+  bool get hasActiveWork => _peers.any(
+    (p) => p._activeOps > 0 || (p.engine?.isRecording ?? false),
+  );
+
   /// The hold-to-talk key, as fcitx names it. An app is told on connecting, because where it
   /// has no text box the input method sees no key and the app must watch for it itself.
   String? holdKey;
@@ -185,6 +195,7 @@ class _Peer implements VoiceKeyTarget {
 
   /// A start still opening the microphone when the app left must be ended too.
   Future<bool>? _starting;
+  int _activeOps = 0;
 
   @override
   void keyDown() => socket.send({'ev': 'key', 'phase': 'down'});
@@ -233,6 +244,11 @@ class _Peer implements VoiceKeyTarget {
       _asking = null;
       return;
     }
+    if (_server.draining && (op == 'start' || op == 'start_local')) {
+      _server.log?.call('update_draining_refused', {'op': op, 'app': app});
+      answer({'ok': false, 'why': 'update_draining'});
+      return;
+    }
     final e = engine ??= _attach(_server.newEngine(app));
     final path = m['path'] as String?, context = m['context'] as String?;
     try {
@@ -244,7 +260,9 @@ class _Peer implements VoiceKeyTarget {
         case 'can_record':
           answer({'ok': await e.canRecord()});
         case 'start':
-          final ok = await (_starting = e.startStreaming(context: context, savePath: path));
+          _activeOps++;
+          final ok = await (_starting = e.startStreaming(context: context, savePath: path))
+              .whenComplete(() => _activeOps--);
           answer({'ok': ok, 'why': ?e.startRefusal});
         case 'stop':
           await e.stopStreaming();
@@ -253,12 +271,16 @@ class _Peer implements VoiceKeyTarget {
           await e.cancelStreaming();
           answer();
         case 'start_local':
-          final ok = await (_starting = e.startLocalCapture(savePath: path));
+          _activeOps++;
+          final ok = await (_starting = e.startLocalCapture(savePath: path))
+              .whenComplete(() => _activeOps--);
           answer({'ok': ok, 'why': ?e.startRefusal});
         case 'stop_local':
           answer({'path': await e.stopLocalCapture()});
         case 'transcribe':
-          answer({'text': await e.transcribeFile(path!, context: context)});
+          _activeOps++;
+          final text = await e.transcribeFile(path!, context: context).whenComplete(() => _activeOps--);
+          answer({'text': text});
         case 'settled':
           await e.recordingSettled;
           answer();

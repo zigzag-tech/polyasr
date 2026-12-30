@@ -184,6 +184,179 @@ void main() {
         reason: 'the wait was named, not silent');
   }, timeout: const Timeout(Duration(seconds: 20)));
 
+  test('post-stop warming heartbeats re-arm the recovery deadline and the '
+      'cold final arrives from streaming', () async {
+    final deadlineEvents = <String>[];
+    service.endpoints = [AsrEndpoint('127.0.0.1', 65041)];
+    final baseTelemetry = service.onTelemetry;
+    service.onTelemetry = (level, source, msg, ctx) {
+      baseTelemetry?.call(level, source, msg, ctx);
+      if (msg == 'coverage_deadline_expired') deadlineEvents.add(msg);
+    };
+
+    expect(await service.startStreaming(), isTrue);
+    await pumpUntil(() => transports.created.isNotEmpty);
+    final transport = transports.latest;
+    await pumpUntil(() => transport.controlOfType('start') != null);
+    ack(transport);
+    recorder.emit(pcm(3200, 1));
+    await pumpUntil(() => service.session!.capturedSeq == 1);
+
+    await service.stopStreaming();
+    final session = service.session!;
+    expect(transport.controlOfType('stop'), isNotNull);
+
+    // 5 heartbeats at ~1.1 s intervals: the last lands at ~5.5 s, past the old
+    // fixed 5 s no-partial timer armed at stop. Each is load progress.
+    for (var i = 0; i < 5; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 1100));
+      transport.deliver({'type': 'warming', 'elapsedMs': (i + 1) * 1100});
+    }
+    transport.deliver({
+      'type': 'final',
+      'sessionId': session.sessionId,
+      'stopId': session.stopId,
+      'recognizedThroughSeq': session.finalCapturedSeq,
+      'final': 'cold load served',
+    });
+    await pumpUntil(() => finals.isNotEmpty, label: 'cold streaming final');
+
+    expect(finals, ['cold load served']);
+    expect(
+      deadlineEvents,
+      isEmpty,
+      reason: 'heartbeats within the warming horizon kept the timer re-armed',
+    );
+    expect(pathFailures, isEmpty);
+    expect(quarantined(), isFalse);
+  }, timeout: const Timeout(Duration(seconds: 20)));
+
+  test('router unavailable refusal + close during post-stop warming neither '
+      'quarantines ws_final_timeout nor races a second recovery timer', () async {
+    service.endpoints = [AsrEndpoint('127.0.0.1', 65042)];
+    expect(await service.startStreaming(), isTrue);
+    await pumpUntil(() => transports.created.isNotEmpty);
+    final first = transports.latest;
+    await pumpUntil(() => first.controlOfType('start') != null);
+    ack(first);
+    recorder.emit(pcm(3200, 1));
+    await pumpUntil(() => service.session!.capturedSeq == 1);
+    first.deliver({'type': 'warming', 'elapsedMs': 900});
+    await pumpUntil(
+      () => service.engineState.answer == AsrEngineAnswer.warming,
+    );
+
+    await service.stopStreaming();
+    // Router's old cold stop cutoff: explicit answer then close, retryAfterS 30
+    // (client honours 8 s). The old 5 s post-stop timer fired at t=5 s inside
+    // that 8 s wait and quarantined the relay as ws_final_timeout.
+    first.deliver({
+      'type': 'error',
+      'error': 'unavailable',
+      'requestId': 'r-warm-stop',
+      'retryAfterS': 30,
+    });
+    await first.drop();
+
+    await Future<void>.delayed(const Duration(milliseconds: 5500));
+    expect(
+      pathFailures,
+      isEmpty,
+      reason:
+          'a service that answered must never be quarantined as a dead path',
+    );
+    expect(quarantined(), isFalse);
+    expect(
+      transports.created.length,
+      1,
+      reason: 'no reissue socket opened underneath the scheduled service retry',
+    );
+
+    await service.cancelStreaming();
+  }, timeout: const Timeout(Duration(seconds: 20)));
+
+  test('first partial after stop upgrades the leftover no-partial timer to '
+      'the full coverage budget', () async {
+    final deadlineEvents = <String>[];
+    service.endpoints = [AsrEndpoint('127.0.0.1', 65043)];
+    final baseTelemetry = service.onTelemetry;
+    service.onTelemetry = (level, source, msg, ctx) {
+      baseTelemetry?.call(level, source, msg, ctx);
+      if (msg == 'coverage_deadline_expired') deadlineEvents.add(msg);
+    };
+
+    expect(await service.startStreaming(), isTrue);
+    await pumpUntil(() => transports.created.isNotEmpty);
+    final transport = transports.latest;
+    await pumpUntil(() => transport.controlOfType('start') != null);
+    ack(transport);
+    recorder.emit(pcm(3200, 1));
+    await pumpUntil(() => service.session!.capturedSeq == 1);
+    await service.stopStreaming();
+    final session = service.session!;
+
+    // Land the first partial at ~4.2 s after stop, inside the 5 s no-partial
+    // timer but close enough that only a re-arm saves it from the 5.0 s firing.
+    await Future<void>.delayed(const Duration(milliseconds: 4200));
+    transport.deliver({'type': 'partial', 'partial': 'part one'});
+    await pumpUntil(() => service.session!.livePartialText.isNotEmpty);
+    await Future<void>.delayed(const Duration(milliseconds: 1400));
+
+    expect(deadlineEvents, isEmpty);
+    expect(pathFailures, isEmpty);
+    expect(
+      transports.created.length,
+      1,
+      reason: 'no reissue started on a stream that is producing partials',
+    );
+
+    transport.deliver({
+      'type': 'final',
+      'sessionId': session.sessionId,
+      'stopId': session.stopId,
+      'recognizedThroughSeq': session.finalCapturedSeq,
+      'final': 'part one and two',
+    });
+    await pumpUntil(() => finals.isNotEmpty);
+    expect(finals, ['part one and two']);
+  }, timeout: const Timeout(Duration(seconds: 20)));
+
+  test('control: a completely unanswered silent route at the deadline still '
+      'records ws_final_timeout', () async {
+    service.endpoints = [AsrEndpoint('127.0.0.1', 65044)];
+    expect(await service.startStreaming(), isTrue);
+    await pumpUntil(() => transports.created.isNotEmpty);
+    final transport = transports.latest;
+    await pumpUntil(() => transport.controlOfType('start') != null);
+    ack(transport);
+    recorder.emit(pcm(3200, 1));
+    await pumpUntil(() => service.session!.capturedSeq == 1);
+    transport.deliver({'type': 'ack', 'ackSeq': 0});
+    await service.stopStreaming();
+
+    service.debugExpireRecoveryDeadlineForTest();
+    await pumpUntil(
+      () => pathFailures.isNotEmpty,
+      label: 'silent unanswered route penalized',
+    );
+    expect(pathFailures, contains('ws_final_timeout'));
+    await service.cancelStreaming();
+  }, timeout: const Timeout(Duration(seconds: 20)));
+
+  test('warming horizon boundary is bounded at 45 s', () {
+    // Integration tests above prove heartbeat re-arming on the wire; the 45 s
+    // ceiling boundary itself is asserted here to avoid a 45 s sleep.
+    expect(warmingExtendsPostStopDeadline(const Duration(seconds: 40)), isTrue);
+    expect(
+      warmingExtendsPostStopDeadline(const Duration(seconds: 45)),
+      isFalse,
+    );
+    expect(
+      warmingExtendsPostStopDeadline(const Duration(seconds: 60)),
+      isFalse,
+    );
+  });
+
   test('retry delay honours retryAfterS within bounds', () {
     expect(harmonyRetryDelay(30, 0), const Duration(seconds: 8));
     expect(harmonyRetryDelay(null, 0), const Duration(seconds: 1));

@@ -23,6 +23,13 @@ enum AsrEngineAnswer {
   unavailable,
 }
 
+/// Whether a `warming` frame from a socket whose first `warming` arrived
+/// [warmingAge] ago still extends a post-stop recovery wait. Pure so the 45 s
+/// ceiling boundary can be tested without a 45 s real-time sleep.
+@visibleForTesting
+bool warmingExtendsPostStopDeadline(Duration warmingAge) =>
+    warmingAge < AsrService._maxWarmingRecoveryWindow;
+
 @immutable
 class AsrEngineState {
   final AsrEngineAnswer answer;
@@ -55,10 +62,47 @@ Duration harmonyRetryDelay(int? retryAfterS, int attempt) {
   return Duration(seconds: asked.clamp(1, 8));
 }
 
+/// Between-pass sleep after a service-unavailable batch pass: the service's
+/// `harmonyRetryDelay` floor, raised (never lowered) to the EARLIEST remaining
+/// endpoint cooldown plus a 50 ms margin. Waking at the earliest cooldown gives
+/// a fresh pass with `ready` non-empty; `orderBatchPassEndpoints` skips every
+/// endpoint still cooling at that instant. Never sleeps below any single
+/// endpoint's retry delay when only that endpoint is retrying, and never
+/// re-POSTs a still-cooling endpoint while another is ready.
+@visibleForTesting
+Duration batchServiceRetrySleep({
+  required int refusal,
+  required int attempt,
+  required Map<String, DateTime> unavailableUntil,
+  required DateTime now,
+}) {
+  var delay = harmonyRetryDelay(refusal > 0 ? refusal : null, attempt);
+  final coolingMs = unavailableUntil.values
+      .map((until) => until.difference(now).inMilliseconds)
+      .where((ms) => ms > 0)
+      .toList()
+    ..sort();
+  if (coolingMs.isNotEmpty && coolingMs.first + 50 > delay.inMilliseconds) {
+    delay = Duration(milliseconds: coolingMs.first + 50);
+  }
+  return delay;
+}
+
+/// Whether [delay] fits strictly inside `deadline - 500 ms` so the sleep never
+/// reaches or crosses `_batchDeadline`.
+@visibleForTesting
+bool batchRetrySleepFitsBudget(Duration delay, DateTime? deadline, DateTime now) =>
+    deadline == null ||
+    now.add(delay).isBefore(deadline.subtract(const Duration(milliseconds: 500)));
+
 /// Per-socket and per-dictation record of what Harmony answered.
 class _HarmonyTrack {
   /// The current socket carried a `warming` frame (reset per socket).
   DateTime? socketWarmingAt;
+
+  /// The LAST `warming` frame on the current socket (every frame, not first).
+  /// Reset in [newSocket] so an old socket's warmer never exempts its replacement.
+  DateTime? lastWarmingAt;
 
   /// The current socket carried an `unavailable` error; its `retryAfterS`
   /// (or 0 when it named none). Reset per socket.
@@ -84,6 +128,7 @@ class _HarmonyTrack {
 
   void newSocket() {
     socketWarmingAt = null;
+    lastWarmingAt = null;
     socketRefusal = null;
   }
 }
@@ -121,7 +166,9 @@ extension _HarmonyAnswers on AsrService {
       return false;
     }
     if (type == 'warming') {
-      _harmony.socketWarmingAt ??= DateTime.now();
+      final warmingNow = DateTime.now();
+      _harmony.socketWarmingAt ??= warmingNow;
+      _harmony.lastWarmingAt = warmingNow;
       _setEngineState(const AsrEngineState(AsrEngineAnswer.warming));
       _telemetry('info', 'asr.protocol', 'warming', {
         'ep': _currentEndpoint?.toString(),
@@ -131,6 +178,18 @@ extension _HarmonyAnswers on AsrService {
       // A load in progress is progress: the no-partial watchdog must not read
       // it as a stalled path and fail over (which re-places and loads again).
       _scheduleNoPartialFailoverWatchdog(force: true);
+      // Post-stop cold load: heartbeats are progress on the same finalization.
+      // Re-arm the silence window while within the bounded warming horizon.
+      final postStopSession = _session;
+      final firstWarmingAt = _harmony.socketWarmingAt;
+      if (_awaitingFinal &&
+          postStopSession != null &&
+          !postStopSession.isFinalized &&
+          firstWarmingAt != null &&
+          warmingExtendsPostStopDeadline(
+              DateTime.now().difference(firstWarmingAt))) {
+        _armRecoveryDeadline(postStopSession);
+      }
       return true;
     }
     if (type == 'error') {
@@ -171,6 +230,7 @@ extension _HarmonyAnswers on AsrService {
       'refused': _harmony.socketRefusal != null,
       'delay_ms': delay.inMilliseconds,
       'retry': _harmony.retries,
+      'attempt': _harmony.retries,
       'buffered_audio_ms': _bufferedAudioDurationMs,
     });
     return delay;
@@ -179,10 +239,12 @@ extension _HarmonyAnswers on AsrService {
   /// Batch recovery of the held capture, retried while the service answers
   /// `unavailable` (reachable, no engine yet) instead of ending the dictation
   /// `recognition_blocked` with audio nobody resends. Bounded by
-  /// [_HarmonyTrack.maxBatchRetries]; each pass gets the full batch budget.
-  /// Any other failure ends it as before, with the spool kept.
+  /// [_HarmonyTrack.maxBatchRetries]; all passes share the dictation's one
+  /// batch deadline and never sleep past it. Any other failure ends it as
+  /// before, with the spool kept.
   Future<String?> _batchWithServiceRetries(
       DictationSession session, AsrEndpoint? failedEp) async {
+    final deadline = _batchDeadline;
     for (var attempt = 0;; attempt++) {
       _harmony.batchRefusal = null;
       final text = await _httpFallbackTranscribe(deprioritize: failedEp);
@@ -199,18 +261,35 @@ extension _HarmonyAnswers on AsrService {
         });
         return text;
       }
-      final delay = harmonyRetryDelay(refusal > 0 ? refusal : null, attempt);
+      final now = DateTime.now();
+      final delay = batchServiceRetrySleep(
+        refusal: refusal,
+        attempt: attempt,
+        unavailableUntil: session.batchUnavailableUntil,
+        now: now,
+      );
+      // Never sleep to or past _batchDeadline: stop retrying now so
+      // _runBatchRecovery reports its explicit blocked outcome early. Never
+      // substitute a shorter sleep that would re-POST still-cooling endpoints.
+      if (!batchRetrySleepFitsBudget(delay, deadline, now)) {
+        _telemetry('warn', 'asr.batch', 'service_retries_spent', {
+          'session_id': session.sessionId,
+          'retries': attempt,
+          'reason': 'deadline_would_be_exceeded',
+        });
+        return text;
+      }
       _setEngineState(AsrEngineState(AsrEngineAnswer.unavailable,
-          retryAt: DateTime.now().add(delay)));
+          retryAt: now.add(delay)));
       _telemetry('info', 'asr.batch', 'service_retry_scheduled', {
         'session_id': session.sessionId,
         'delay_ms': delay.inMilliseconds,
         'retry': attempt + 1,
+        'attempt': attempt + 1,
         'audio_ms': _bufferedAudioDurationMs,
       });
       await Future<void>.delayed(delay);
       if (!identical(_session, session)) return null;
-      _batchDeadline = DateTime.now().add(AsrService._batchRecoveryBudget);
     }
   }
 

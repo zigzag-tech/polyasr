@@ -38,6 +38,9 @@ extension _WsFailover on AsrService {
       await _cleanup(notifyDone: false);
       return;
     }
+    if (session != null && session.owner == FinalizationOwner.batch) {
+      return;
+    }
     // Until `start` is acked the opening handshake owns the socket. Failing
     // over from here too gave it two owners: the handshake's ack timer later
     // closed the healthy replacement and quarantined its engine (log
@@ -90,16 +93,34 @@ extension _WsFailover on AsrService {
     _wsSub = null;
     _wsChannel = null;
     await _closeSocketBounded(oldSub, oldChannel);
+    _protocolReady = false;
+    if (session != null && session.frontierFrozen && !session.isFinalized) {
+      // Replace the dead socket's stop timer with one deadline that spans this
+      // reconnect's breather, connect and resume. Handshake grace applies once
+      // we re-arm after a resumed stop below.
+      _armRecoveryDeadline(session,
+          delay: (serviceRetry ?? const Duration(milliseconds: 500)) +
+              AsrService._stopReissueDeadline +
+              AsrService._stopHandshakeGrace);
+    }
 
     // Short breather so a network flap doesn't get hammered; the service's
     // own delay when it said it could not serve yet.
     await Future.delayed(serviceRetry ?? const Duration(milliseconds: 500));
     if (!identical(_session, session)) return;
-    if (session != null && session.isFinalized) return;
+    if (session != null &&
+        (session.isFinalized || session.owner == FinalizationOwner.batch)) {
+      return;
+    }
     if (!_isRecording && (session == null || !session.frontierFrozen)) return;
 
-    final picked =
-        serviceRetry != null ? pickBest() : pickBest(exclude: failedEp);
+    // Never fail over onto a quarantined/cooling route from the picker's tail
+    // or back onto the route that just dropped. A service answer on this socket
+    // still permits retrying this route (which is excluded only if it is now
+    // quarantined/cooling on its own).
+    final picked = serviceRetry != null
+        ? _eligibleRanked().firstOrNull
+        : _eligibleRanked(excludeKey: failedEp?.id).firstOrNull;
     if (picked == null) {
       _telemetry('error', 'asr.failover', 'no_alternative');
       _enterBatchRecovery('no_alternative');
@@ -118,6 +139,11 @@ extension _WsFailover on AsrService {
       // Recurse — _handleWsDisconnect will try the next alternative or
       // give up once _failoverCount exhausts.
       return _handleWsDisconnect(reason: 'failover_connect_failed', error: e);
+    }
+    if (session != null &&
+        (session.isFinalized || session.owner == FinalizationOwner.batch)) {
+      await _closeWebSocketQuietly();
+      return;
     }
 
     _currentEndpoint = nextEp;

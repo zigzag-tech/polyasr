@@ -363,7 +363,7 @@ List<AsrEndpoint> asrEndpointsFromNodes(NodeManifestV2 manifest, {DateTime? nowU
         bearerToken: n.tokens[kNodeTranscribe],
         tokenExpiresAt: n.tokenExpiresAt,
         healthUri: n.baseUri.replace(path: kNodeTranscribeHealthPath),
-        wsUri: n.baseUri.replace(scheme: 'wss', path: kNodeTranscribeWsPath),
+        wsUri: n.baseUri.replace(scheme: 'wss', port: n.port ?? 443, path: kNodeTranscribeWsPath),
         batchUri: n.baseUri.replace(path: kNodeTranscribeBatchPath),
       ),
   ];

@@ -37,6 +37,18 @@ Duration? noPartialWatchdogRemaining({
 /// unacked window is about 2.5 s of audio) and far short of that case.
 const Duration kPathBacklogLimit = Duration(seconds: 4);
 
+/// Minimum wall-clock silence of audio ack progress before a backlogged route
+/// is left. Must exceed the router's 5 s warm pre-partial failover so the
+/// router fails over its own upstream first instead of the client tearing down
+/// a socket whose engine is being replaced (unacked audio crosses 4 s after
+/// only ~2 s of stall once the 2 s send window fills).
+const Duration kPathBacklogAckStall = Duration(seconds: 8);
+
+/// A `warming` frame younger than this on the current route exempts a
+/// backlogged socket. Recency-based so replacement loads AFTER a partial are
+/// protected too, matching the router's ~3 s warming heartbeat cadence.
+const Duration kPathBacklogWarmingGrace = Duration(seconds: 10);
+
 /// Milliseconds of captured audio after [ackedSeq] (inclusive, -1 for none),
 /// out of [capturedChunks] chunks totalling [capturedBytes] at
 /// [bytesPerSecond]. Chunks vary in size by device, so this scales by the
