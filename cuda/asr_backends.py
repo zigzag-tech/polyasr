@@ -277,7 +277,7 @@ class R2T2Backend:
 
 
 def _shutdown_vllm(model: Any) -> None:
-    """Release vLLM's executor before Harmony drops the last model reference."""
+    """Release vLLM's executor before YakGrid drops the last model reference."""
     engine = getattr(model, "model", None)
     engine = getattr(engine, "llm_engine", None)
     if engine is None:

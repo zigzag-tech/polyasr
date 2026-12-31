@@ -120,11 +120,11 @@ extension _BatchTranscription on AsrService {
       _handleCapabilityRejected(ep, 'http_batch_status:${result.statusCode}');
     } else if (result.serviceUnavailable) {
       // Reachable; the service said no engine can serve yet. Not a path
-      // failure: recovery retries it (src/harmony_answer.dart), skipping this
+      // failure: recovery retries it (src/yakgrid_answer.dart), skipping this
       // endpoint until its cooldown expires while other endpoints stay fresh.
       final retryS = result.retryAfterS;
       final cooldownS = (retryS ?? 10).clamp(1, 30);
-      _harmony.batchRefusal = retryS ?? 10;
+      _yakgrid.batchRefusal = retryS ?? 10;
       _session?.batchUnavailableUntil[ep.id] =
           DateTime.now().add(Duration(seconds: cooldownS));
     } else {

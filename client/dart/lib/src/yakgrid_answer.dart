@@ -4,7 +4,7 @@ part of '../asr_client.dart';
 /// answered from.
 ///
 /// Field log 1796354767682 (2026-12-04): both relays were reachable the whole
-/// time, and Harmony answered every dictation, first with `warming` while a
+/// time, and YakGrid answered every dictation, first with `warming` while a
 /// cold unit loaded, then with `{"type":"error","error":"unavailable"}` when no
 /// unit could serve. The client read each answer as a dead path: it
 /// quarantined both relays for five minutes, the route line said "no engine
@@ -56,14 +56,14 @@ class AsrEngineState {
 /// audio is spooled, and a fresh attempt is cheap (the router re-places it),
 /// so waiting the router's default 30 s would only delay the first word.
 @visibleForTesting
-Duration harmonyRetryDelay(int? retryAfterS, int attempt) {
+Duration yakgridRetryDelay(int? retryAfterS, int attempt) {
   final backoff = 1 << attempt.clamp(0, 3); // 1, 2, 4, 8 s
   final asked = retryAfterS ?? backoff;
   return Duration(seconds: asked.clamp(1, 8));
 }
 
 /// Between-pass sleep after a service-unavailable batch pass: the service's
-/// `harmonyRetryDelay` floor, raised (never lowered) to the EARLIEST remaining
+/// `yakgridRetryDelay` floor, raised (never lowered) to the EARLIEST remaining
 /// endpoint cooldown plus a 50 ms margin. Waking at the earliest cooldown gives
 /// a fresh pass with `ready` non-empty; `orderBatchPassEndpoints` skips every
 /// endpoint still cooling at that instant. Never sleeps below any single
@@ -76,7 +76,7 @@ Duration batchServiceRetrySleep({
   required Map<String, DateTime> unavailableUntil,
   required DateTime now,
 }) {
-  var delay = harmonyRetryDelay(refusal > 0 ? refusal : null, attempt);
+  var delay = yakgridRetryDelay(refusal > 0 ? refusal : null, attempt);
   final coolingMs = unavailableUntil.values
       .map((until) => until.difference(now).inMilliseconds)
       .where((ms) => ms > 0)
@@ -95,8 +95,8 @@ bool batchRetrySleepFitsBudget(Duration delay, DateTime? deadline, DateTime now)
     deadline == null ||
     now.add(delay).isBefore(deadline.subtract(const Duration(milliseconds: 500)));
 
-/// Per-socket and per-dictation record of what Harmony answered.
-class _HarmonyTrack {
+/// Per-socket and per-dictation record of what YakGrid answered.
+class _YakGridTrack {
   /// The current socket carried a `warming` frame (reset per socket).
   DateTime? socketWarmingAt;
 
@@ -133,42 +133,42 @@ class _HarmonyTrack {
   }
 }
 
-extension _HarmonyAnswers on AsrService {
+extension _YakGridAnswers on AsrService {
   void _setEngineState(AsrEngineState next) {
-    if (_harmony.state == next) return;
-    _harmony.state = next;
+    if (_yakgrid.state == next) return;
+    _yakgrid.state = next;
     try {
-      _harmony.listener?.call(next);
+      _yakgrid.listener?.call(next);
     } catch (_) {
       // Diagnostics must never affect recording.
     }
   }
 
-  void _resetHarmonyForDictation() {
-    _harmony
+  void _resetYakGridForDictation() {
+    _yakgrid
       ..newSocket()
       ..retries = 0
       ..batchRefusal = null;
     _setEngineState(AsrEngineState.ready);
   }
 
-  /// Harmony's own frames. Returns true when [type] was one of them.
+  /// YakGrid's own frames. Returns true when [type] was one of them.
   /// A partial or final is proof an engine serves: the state returns to ready.
-  bool _onHarmonyFrame(String? type, Map<String, dynamic> data) {
+  bool _onYakGridFrame(String? type, Map<String, dynamic> data) {
     if (type == 'partial' || type == 'final') {
       _setEngineState(AsrEngineState.ready);
       return false;
     }
     if ((type == 'started' || type == 'resumed') &&
-        _harmony.state.answer == AsrEngineAnswer.unavailable) {
+        _yakgrid.state.answer == AsrEngineAnswer.unavailable) {
       // The retry reached the service again; what it says next is the state.
       _setEngineState(AsrEngineState.ready);
       return false;
     }
     if (type == 'warming') {
       final warmingNow = DateTime.now();
-      _harmony.socketWarmingAt ??= warmingNow;
-      _harmony.lastWarmingAt = warmingNow;
+      _yakgrid.socketWarmingAt ??= warmingNow;
+      _yakgrid.lastWarmingAt = warmingNow;
       _setEngineState(const AsrEngineState(AsrEngineAnswer.warming));
       _telemetry('info', 'asr.protocol', 'warming', {
         'ep': _currentEndpoint?.toString(),
@@ -181,7 +181,7 @@ extension _HarmonyAnswers on AsrService {
       // Post-stop cold load: heartbeats are progress on the same finalization.
       // Re-arm the silence window while within the bounded warming horizon.
       final postStopSession = _session;
-      final firstWarmingAt = _harmony.socketWarmingAt;
+      final firstWarmingAt = _yakgrid.socketWarmingAt;
       if (_awaitingFinal &&
           postStopSession != null &&
           !postStopSession.isFinalized &&
@@ -194,7 +194,7 @@ extension _HarmonyAnswers on AsrService {
     }
     if (type == 'error') {
       final retryS = _intField(data, 'retryAfterS');
-      _harmony.socketRefusal = retryS ?? 0;
+      _yakgrid.socketRefusal = retryS ?? 0;
       _telemetry('warn', 'asr.protocol', 'service_refused', {
         'ep': _currentEndpoint?.toString(),
         'error': data['error']?.toString(),
@@ -205,32 +205,32 @@ extension _HarmonyAnswers on AsrService {
     return false;
   }
 
-  /// A socket closed after Harmony answered on it: the endpoint is reachable
+  /// A socket closed after YakGrid answered on it: the endpoint is reachable
   /// and must not be quarantined. Returns the delay before the next attempt,
   /// or null once the bounded retries are spent (the caller then takes its
   /// ordinary failover path, which ends in batch recovery with audio kept).
-  Duration? _harmonyRetryAfterDrop(AsrEndpoint? ep) {
-    if (!_harmony.socketAnswered) return null;
-    if (_harmony.retries >= _HarmonyTrack.maxRetries) {
+  Duration? _yakgridRetryAfterDrop(AsrEndpoint? ep) {
+    if (!_yakgrid.socketAnswered) return null;
+    if (_yakgrid.retries >= _YakGridTrack.maxRetries) {
       _telemetry('warn', 'asr.failover', 'service_retries_spent', {
         'ep': ep?.toString(),
-        'retries': _harmony.retries,
+        'retries': _yakgrid.retries,
       });
       return null;
     }
-    final delay = harmonyRetryDelay(
-        (_harmony.socketRefusal ?? 0) > 0 ? _harmony.socketRefusal : null,
-        _harmony.retries);
-    _harmony.retries++;
+    final delay = yakgridRetryDelay(
+        (_yakgrid.socketRefusal ?? 0) > 0 ? _yakgrid.socketRefusal : null,
+        _yakgrid.retries);
+    _yakgrid.retries++;
     _setEngineState(AsrEngineState(AsrEngineAnswer.unavailable,
         retryAt: DateTime.now().add(delay)));
     _telemetry('info', 'asr.failover', 'service_retry_scheduled', {
       'ep': ep?.toString(),
-      'warming': _harmony.socketWarmingAt != null,
-      'refused': _harmony.socketRefusal != null,
+      'warming': _yakgrid.socketWarmingAt != null,
+      'refused': _yakgrid.socketRefusal != null,
       'delay_ms': delay.inMilliseconds,
-      'retry': _harmony.retries,
-      'attempt': _harmony.retries,
+      'retry': _yakgrid.retries,
+      'attempt': _yakgrid.retries,
       'buffered_audio_ms': _bufferedAudioDurationMs,
     });
     return delay;
@@ -239,22 +239,22 @@ extension _HarmonyAnswers on AsrService {
   /// Batch recovery of the held capture, retried while the service answers
   /// `unavailable` (reachable, no engine yet) instead of ending the dictation
   /// `recognition_blocked` with audio nobody resends. Bounded by
-  /// [_HarmonyTrack.maxBatchRetries]; all passes share the dictation's one
+  /// [_YakGridTrack.maxBatchRetries]; all passes share the dictation's one
   /// batch deadline and never sleep past it. Any other failure ends it as
   /// before, with the spool kept.
   Future<String?> _batchWithServiceRetries(
       DictationSession session, AsrEndpoint? failedEp) async {
     final deadline = _batchDeadline;
     for (var attempt = 0;; attempt++) {
-      _harmony.batchRefusal = null;
+      _yakgrid.batchRefusal = null;
       final text = await _httpFallbackTranscribe(deprioritize: failedEp);
       if (text != null && text.trim().isNotEmpty) {
         _setEngineState(AsrEngineState.ready);
         return text;
       }
-      final refusal = _harmony.batchRefusal;
+      final refusal = _yakgrid.batchRefusal;
       if (refusal == null || !identical(_session, session)) return text;
-      if (attempt >= _HarmonyTrack.maxBatchRetries) {
+      if (attempt >= _YakGridTrack.maxBatchRetries) {
         _telemetry('warn', 'asr.batch', 'service_retries_spent', {
           'session_id': session.sessionId,
           'retries': attempt,
@@ -304,9 +304,9 @@ extension _HarmonyAnswers on AsrService {
     final generation = _streamGeneration;
     final ep = _currentEndpoint;
     if (ep == null) return;
-    // With an alternative, silence fails over; with none, only Harmony's own
+    // With an alternative, silence fails over; with none, only YakGrid's own
     // answer (warming) gives the watchdog something to wait for.
-    if (pickBest(exclude: ep) == null && _harmony.socketWarmingAt == null) return;
+    if (pickBest(exclude: ep) == null && _yakgrid.socketWarmingAt == null) return;
     _noPartialFailoverTimer = Timer(delay ?? AsrService._noPartialFailoverDelay, () {
       _noPartialFailoverTimer = null;
       final remaining = noPartialWatchdogRemaining(speechOnsetAt: _onset.at,
@@ -314,7 +314,7 @@ extension _HarmonyAnswers on AsrService {
       if (remaining != null && generation == _streamGeneration) {
         return _scheduleNoPartialFailoverWatchdog(delay: remaining);
       }
-      final warmingAt = _harmony.socketWarmingAt;
+      final warmingAt = _yakgrid.socketWarmingAt;
       if (warmingAt != null &&
           generation == _streamGeneration &&
           DateTime.now().difference(warmingAt) < const Duration(seconds: 60)) {

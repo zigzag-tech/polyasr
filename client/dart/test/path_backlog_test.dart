@@ -189,7 +189,7 @@ void main() {
       await pumpUntil(() => service.debugSocketHasWarmingForTest);
       expect(service.debugSocketHasWarmingForTest, isTrue);
 
-      service.debugNewHarmonySocketForTest();
+      service.debugNewYakGridSocketForTest();
       expect(service.debugSocketHasWarmingForTest, isFalse,
           reason: 'newSocket() resets both socketWarmingAt and lastWarmingAt');
     });

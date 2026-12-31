@@ -1,4 +1,4 @@
-// A node route fronts Harmony, whose `start` ack waits for a resident engine;
+// A node route fronts YakGrid, whose `start` ack waits for a resident engine;
 // the 2 s floor read a cold engine as a stall and quarantined the node
 // (build 3582 evidence, 2026-11-12). Non-node routes keep the tight floor.
 import 'dart:io';

@@ -63,9 +63,9 @@ extension _WsFailover on AsrService {
     // The service answered on this socket (`warming`, or `unavailable`): the
     // endpoint is reachable, so it is not quarantined, no failover attempt is
     // spent, and the same best route is retried after the service's own
-    // delay while capture keeps spooling (src/harmony_answer.dart).
-    final answered = _harmony.socketAnswered;
-    final serviceRetry = _harmonyRetryAfterDrop(failedEp);
+    // delay while capture keeps spooling (src/yakgrid_answer.dart).
+    final answered = _yakgrid.socketAnswered;
+    final serviceRetry = _yakgridRetryAfterDrop(failedEp);
     if (failedEp != null) {
       if (!answered) _recordAsrPathFailure(failedEp, 'ws_drop_midstream:$reason');
       _telemetry('warn', 'asr.failover', 'ws_drop', {
@@ -76,7 +76,7 @@ extension _WsFailover on AsrService {
       });
     }
     // That answer is spent; a connect failure from here is a path failure.
-    _harmony.newSocket();
+    _yakgrid.newSocket();
 
     if (serviceRetry == null) {
       if (_failoverCount >= AsrService._maxFailoverAttempts) {

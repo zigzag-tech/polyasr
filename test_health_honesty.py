@@ -1,6 +1,6 @@
 """Health must not report green while the streaming path is dead.
 
-Regression tests for the 2026-07-14 outage: the HF cache was wiped, Harmony
+Regression tests for the 2026-07-14 outage: the HF cache was wiped, YakGrid
 evicted the idle model, the reload failed, and every session returned empty text
 for 35 minutes while /health served {"status": "ok", "healthy": true}.
 

@@ -6,7 +6,7 @@ Status: SPEC → implemented 2026-07-14.
 
 2026-07-14: `~/.cache/huggingface/hub/` was wiped on xc-mac-studio. polyasr did not
 crash — the model was already resident, so it served correctly until **15:31**, when
-Harmony evicted it as idle. The reload then failed (`LocalEntryNotFoundError`,
+YakGrid evicted it as idle. The reload then failed (`LocalEntryNotFoundError`,
 `HF_HUB_OFFLINE=1`), and **from 15:36 every session returned empty text** — partials
 *and* finals. The user's dictation showed "Listening…" forever.
 
@@ -71,7 +71,7 @@ weights are present AND the streaming probe is not failing AND (when the unit is
 servable) a probe has succeeded within the staleness window. Otherwise `"degraded"`,
 with `reasons[]` naming what is wrong. This makes the EXISTING speech-health-monitor
 page voxlert with no new machinery — detection stays in polyasr, which is the correct
-layer (a benchday-side `launchctl kickstart` would fight Harmony's leases).
+layer (a benchday-side `launchctl kickstart` would fight YakGrid's leases).
 
 **R5 — A stale probe SHALL NOT read as healthy.** `healthy` requires a *successful*
 probe within `PROBE_STALE_AFTER_SEC` (default 4× the keepwarm interval) whenever the

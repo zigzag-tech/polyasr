@@ -62,7 +62,7 @@ from asr_backends import load_backend  # noqa: E402
 from backend_config import BackendController, DEFAULTS, context_text  # noqa: E402
 from log_storage import prune_log_storage  # noqa: E402
 from asr_evidence import AsrEvidence, inventory as evidence_inventory  # noqa: E402
-from harmony_units import (  # noqa: E402
+from yakgrid_units import (  # noqa: E402
     FIRST_SPEAKER_KIND, FIRST_SPEAKER_UNIT, UNIT_ATTRIBUTES, UnknownUnitError,
     first_speaker_coload_enabled, model_family, resolve_fs_model_path,
     resolve_request_unit, validate_coload_startup,
@@ -574,7 +574,7 @@ def _load_diarize_model():
 #
 # A SECOND polyasr sharing one card is a different case, and the reason this tier
 # is a knob. Residency is per PROCESS: two nodes serving `asr` on one GPU hold two
-# copies of the weights, and two HARD_PINs are two floors neither of which Harmony
+# copies of the weights, and two HARD_PINs are two floors neither of which YakGrid
 # may ever preempt. On xc-tower-ubuntu that was 9.5 GB of un-evictable VRAM on a
 # 24 GB card sitting at 96%, for a replica serving 3 requests a day. The replica is
 # worth having for concurrency; it is not worth a permanent floor. So the PRIMARY
@@ -1015,7 +1015,7 @@ def _attach_livestack() -> None:
             name = backend_controller.active or cfg["backend"]
             selected = cfg[name]
             streaming = "synthetic" if FIRST_SPEAKER else "native" if name == "r2t2" or selected.get("native_streaming") else "synthetic"
-            from harmony_units import model_family
+            from yakgrid_units import model_family
             inv = evidence_inventory(backend=name, model=selected["model"],
                                      model_revision=selected["revision"], streaming=streaming,
                                      evidence=_asr_evidence)
@@ -1029,7 +1029,7 @@ def _attach_livestack() -> None:
                                     gpu_call=_gpu_call, port=int(_env("PORT", "8766")),
                                     in_flight=_count, inventory=_inventory)
     except ImportError as exc:
-        raise RuntimeError("PolyASR requires Livestack Harmony; refusing standalone GPU residency") from exc
+        raise RuntimeError("PolyASR requires Livestack YakGrid; refusing standalone GPU residency") from exc
 
 
 async def _idle_evict_loop():
@@ -1185,7 +1185,7 @@ async def model_unload():
 def _resolve_batch_unit(request: Request, unit_query: Optional[str]) -> str:
     try:
         return resolve_request_unit(
-            header_unit=request.headers.get("x-harmony-unit"),
+            header_unit=request.headers.get("x-yakgrid-unit"),
             query_unit=unit_query,
             available_units=_UNITS.keys(),
             default_unit=ASR_UNIT,
@@ -1194,7 +1194,7 @@ def _resolve_batch_unit(request: Request, unit_query: Optional[str]) -> str:
         raise HTTPException(
             status_code=400,
             detail={"error": "unknown_unit",
-                    "unit": unit_query or request.headers.get("x-harmony-unit")},
+                    "unit": unit_query or request.headers.get("x-yakgrid-unit")},
         )
 
 
@@ -2701,7 +2701,7 @@ async def _ws_transcribe_impl(ws: WebSocket):
                         break
                     _prune_protocol_sessions()
                     prior_sess = _protocol_sessions.get(protocol_session_id)
-                    header_unit = ws.headers.get("x-harmony-unit")
+                    header_unit = ws.headers.get("x-yakgrid-unit")
                     query_unit = ws.query_params.get("unit")
                     try:
                         resolved_unit = resolve_request_unit(
@@ -3060,7 +3060,7 @@ async def _ws_transcribe_impl(ws: WebSocket):
 
         # Close with 1000 once the loop ends (after `final`, or after reporting
         # an unsupported message). Returning without a close frame drops the
-        # connection: the Harmony facade read that as ConnectionClosedError and
+        # connection: the YakGrid facade read that as ConnectionClosedError and
         # the speech router logged every served dictation as 503 (2026-12-15).
         try:
             await ws.close(code=1000)

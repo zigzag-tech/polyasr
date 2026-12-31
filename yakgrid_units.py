@@ -1,4 +1,4 @@
-"""What polyasr's Harmony units ARE, declared once.
+"""What polyasr's YakGrid units ARE, declared once.
 
 Both servers (cuda/server.py, the MLX server.py) pass these attributes to their
 ManagedUnits, so the fleet's unit catalog, placement and request vocabulary can see the

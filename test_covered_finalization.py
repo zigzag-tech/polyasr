@@ -258,7 +258,7 @@ def test_short_utterance_still_returns_the_tail(client, decoder):
 
 def test_a_served_session_closes_with_1000(client, decoder):
     """2026-12-15: after `final` the handler returned without a close frame, the
-    Harmony facade read the dropped connection as ConnectionClosedError, and the
+    YakGrid facade read the dropped connection as ConnectionClosedError, and the
     speech router logged every served dictation as 503."""
     with client.websocket_connect("/ws/transcribe") as ws:
         start(ws, "sess-close")

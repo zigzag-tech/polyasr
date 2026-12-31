@@ -51,7 +51,7 @@ import polyasr_public_errors as pub  # noqa: E402
 import polyasr_diarize  # noqa: E402
 from first_speaker import transcribe_after_opening  # noqa: E402
 from asr_evidence import AsrEvidence, inventory as evidence_inventory  # noqa: E402
-from harmony_units import (  # noqa: E402
+from yakgrid_units import (  # noqa: E402
     FIRST_SPEAKER_KIND, FIRST_SPEAKER_UNIT, UNIT_ATTRIBUTES, UnknownUnitError,
     first_speaker_coload_enabled, model_family, resolve_fs_model_path,
     resolve_request_unit, validate_coload_startup,
@@ -265,11 +265,11 @@ ASR_STREAM_FINALIZATION_MODE = _env("STREAM_FINALIZATION_MODE", "latency")
 # Streaming-quality self-heal. The persistent MLX Session's short-window decode
 # path silently rots over long uptime (days): it returns EMPTY text for real
 # speech on the streaming/partial path while the full-buffer (batch/final) path
-# and /health stay green — so Harmony's residency+liveness health never trips,
+# and /health stay green — so YakGrid's residency+liveness health never trips,
 # and dictation dies with the model still "healthy". The keepwarm loop already
 # runs an idle-gated inference through the SAME _transcribe_buffer the partials
 # use; we upgrade it to transcribe a canonical speech clip and assert non-empty
-# output. Consecutive blanks => reload the asr unit through the (Harmony-wired)
+# output. Consecutive blanks => reload the asr unit through the (YakGrid-wired)
 # manager; if a reload doesn't clear it, exit for launchd to restart the process.
 ASR_STREAMING_PROBE = _envflag("STREAMING_PROBE", "1")
 # Consecutive blank probes before reloading the asr unit in place.
@@ -649,7 +649,7 @@ def _asr_weights_present() -> bool:
     """Can the ASR model be loaded from the local HF cache, right now?
 
     Cheap: resolves the snapshot offline — no GPU, no inference, and it does NOT
-    resurrect an evicted unit (so it is safe to call on a timer while Harmony has
+    resurrect an evicted unit (so it is safe to call on a timer while YakGrid has
     the model evicted). This is the check that catches a wiped/incomplete cache,
     which is otherwise invisible until the next reload.
     """
@@ -727,7 +727,7 @@ def _load_diarize_model():
 # co-resident polytts/renderer.
 # footprint = Metal bytes (weights + peak activation), mirrors the CUDA node's
 # estimates; refine with yakgrid.measure_footprint(). All units yield
-# to Harmony; a dictation service must not impose a permanent GPU floor.
+# to YakGrid; a dictation service must not impose a permanent GPU floor.
 # A first-speaker server is another kind of node with another unit name, so a
 # caller asking for ordinary speech recognition can never be sent to it: it
 # leaves out everybody but the first speaker (a meeting would lose the rest).
@@ -1129,7 +1129,7 @@ def _attach_livestack() -> None:
         # broker cannot infer (a POST shows it our source address, not what we
         # listen on), and it is the same value we hand uvicorn at the bottom.
         def _inventory() -> dict:
-            from harmony_units import model_family
+            from yakgrid_units import model_family
             inv = evidence_inventory(backend=ASR_BACKEND_NAME, model=MODEL_NAME,
                                      model_revision=MODEL_REVISION, streaming="synthetic",
                                      evidence=_asr_evidence)
@@ -1143,7 +1143,7 @@ def _attach_livestack() -> None:
                                     in_flight=_busy, inventory=_inventory)
         log.info("livestack residence attached (host=%s, kind=%s)", HOST_ID, NODE_KIND)
     except ImportError as exc:
-        raise RuntimeError("PolyASR requires Livestack Harmony; refusing standalone GPU residency") from exc
+        raise RuntimeError("PolyASR requires Livestack YakGrid; refusing standalone GPU residency") from exc
 
 
 @app.on_event("startup")
@@ -1290,7 +1290,7 @@ async def model_unload():
 def _resolve_batch_unit(request: Request, unit_query: Optional[str]) -> str:
     try:
         return resolve_request_unit(
-            header_unit=request.headers.get("x-harmony-unit"),
+            header_unit=request.headers.get("x-yakgrid-unit"),
             query_unit=unit_query,
             available_units=_UNITS.keys(),
             default_unit=ASR_UNIT,
@@ -1299,7 +1299,7 @@ def _resolve_batch_unit(request: Request, unit_query: Optional[str]) -> str:
         raise HTTPException(
             status_code=400,
             detail={"error": "unknown_unit",
-                    "unit": unit_query or request.headers.get("x-harmony-unit")},
+                    "unit": unit_query or request.headers.get("x-yakgrid-unit")},
         )
 
 
@@ -2832,7 +2832,7 @@ async def ws_transcribe(ws: WebSocket):
                         break
                     _prune_protocol_sessions()
                     prior_sess = _protocol_sessions.get(protocol_session_id)
-                    header_unit = ws.headers.get("x-harmony-unit")
+                    header_unit = ws.headers.get("x-yakgrid-unit")
                     query_unit = ws.query_params.get("unit")
                     try:
                         resolved_unit = resolve_request_unit(
@@ -3157,7 +3157,7 @@ async def ws_transcribe(ws: WebSocket):
 
         # Close with 1000 once the loop ends (after `final`, or after reporting
         # an unsupported message). Returning without a close frame drops the
-        # connection: the Harmony facade read that as ConnectionClosedError and
+        # connection: the YakGrid facade read that as ConnectionClosedError and
         # the speech router logged every served dictation as 503 (2026-12-15).
         try:
             await ws.close(code=1000)
