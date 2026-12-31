@@ -44,7 +44,7 @@ extension _PathBacklog on AsrService {
     if (backlogMs < kPathBacklogLimit.inMilliseconds) return;
 
     final now = DateTime.now();
-    final lastWarming = _harmony.lastWarmingAt;
+    final lastWarming = _yakgrid.lastWarmingAt;
     final warmingRemainingMs = lastWarming != null &&
             now.difference(lastWarming) < kPathBacklogWarmingGrace
         ? kPathBacklogWarmingGrace.inMilliseconds -
@@ -96,7 +96,7 @@ extension _PathBacklog on AsrService {
     // The engine answering `warming` earlier on this socket would make the
     // failover retry this same route as a service delay. The route is the
     // problem here, not the service: forget that answer so it is excluded.
-    _harmony.newSocket();
+    _yakgrid.newSocket();
     unawaited(_handleWsDisconnect(reason: 'path_backlog'));
   }
 

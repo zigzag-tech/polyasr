@@ -49,7 +49,7 @@ extension _RecoveryDeadline on AsrService {
         _stopReissueOutcome == 'pending') {
       return;
     }
-    final answered = _harmony.socketAnswered;
+    final answered = _yakgrid.socketAnswered;
     _telemetry('warn', 'asr.capture', 'coverage_deadline_expired', {
       'session_id': session.sessionId,
       'stop_id': session.stopId,

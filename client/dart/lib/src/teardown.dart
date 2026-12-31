@@ -47,7 +47,7 @@ extension _Teardown on AsrService {
     _context = null;
     _savePath = null;
     _failoverCount = 0;
-    _resetHarmonyForDictation();
+    _resetYakGridForDictation();
     _currentEndpoint = null;
     final audio = _audioSub, messages = _wsSub, socket = _wsChannel;
     _audioSub = null;

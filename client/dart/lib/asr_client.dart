@@ -50,7 +50,7 @@ part 'src/endpoint_health.dart';
 part 'src/endpoint_tiers.dart';
 part 'src/owner_callbacks.dart';
 part 'src/teardown.dart';
-part 'src/harmony_answer.dart';
+part 'src/yakgrid_answer.dart';
 part 'src/ws_failover.dart';
 part 'src/path_backlog.dart';
 part 'src/recovery_deadline.dart';
@@ -214,7 +214,7 @@ class AsrService implements VoiceEngine {
   Timer? _pcmStallTimer; // src/capture_watchdog.dart
   int _pcmRearms = 0;
   AsrTransportChannel? _wsChannel;
-  final _HarmonyTrack _harmony = _HarmonyTrack(); // src/harmony_answer.dart
+  final _YakGridTrack _yakgrid = _YakGridTrack(); // src/yakgrid_answer.dart
   StreamSubscription? _wsSub;
 
   bool _isRecording = false;
@@ -486,14 +486,14 @@ class AsrService implements VoiceEngine {
       _recordAsrPathFailure(ep, 'test_quarantine');
 
   @visibleForTesting
-  void debugNewHarmonySocketForTest() => _harmony.newSocket();
+  void debugNewYakGridSocketForTest() => _yakgrid.newSocket();
 
   @visibleForTesting
   bool get debugSocketHasWarmingForTest =>
-      _harmony.lastWarmingAt != null || _harmony.socketWarmingAt != null;
+      _yakgrid.lastWarmingAt != null || _yakgrid.socketWarmingAt != null;
 
-  AsrEngineState get engineState => _harmony.state;
-  set onEngineState(void Function(AsrEngineState state)? listener) => _harmony.listener = listener;
+  AsrEngineState get engineState => _yakgrid.state;
+  set onEngineState(void Function(AsrEngineState state)? listener) => _yakgrid.listener = listener;
 
   /// A node token is expired or inside the refresh margin (dictation prefetch).
   bool get credentialsNeedRefresh => _endpoints.any(_tokenLapsing);
@@ -841,7 +841,7 @@ class AsrService implements VoiceEngine {
     _recoveryDeadlineTimer?.cancel();
     _recoveryDeadlineTimer = null;
     _failoverCount = 0;
-    _resetHarmonyForDictation();
+    _resetYakGridForDictation();
     _startProtocolSession();
     final session = DictationSession(
       dictationId: _protocolSessionId!,
@@ -1573,7 +1573,7 @@ class AsrService implements VoiceEngine {
       final data = json.decode(message) as Map<String, dynamic>;
       final type = data['type'] as String?;
       _noteRequestId(data['requestId']);
-      if (_onHarmonyFrame(type, data)) return;
+      if (_onYakGridFrame(type, data)) return;
       if (type == 'started' || type == 'resumed') {
         final ackSeq = _intField(data, 'ackSeq') ?? -1;
         _ackedAudioSeq = ackSeq;
@@ -1908,7 +1908,7 @@ class AsrService implements VoiceEngine {
     _protocolStartAck = null;
   }
 
-  /// Node floor: a node fronts Harmony, which acks `start` only once an engine
+  /// Node floor: a node fronts YakGrid, which acks `start` only once an engine
   /// is resident. Measured 2026-11-12 on the asia node's router: 0.7 s warm,
   /// 1.4 s after 75 s idle, and above the old 2 s floor on the 12:19Z and
   /// 12:34Z dictations of build 3582 (engine evicted). The 2 s miss was read as
@@ -1980,11 +1980,11 @@ class AsrService implements VoiceEngine {
       if (generation != _streamGeneration) return false;
       // Socket opened but `start` was never acked. Quarantine this path (so the
       // next tap skips it) unless the service answered on it (it is reachable;
-      // src/harmony_answer.dart), and roll to the next-best endpoint. Cancel the sub
+      // src/yakgrid_answer.dart), and roll to the next-best endpoint. Cancel the sub
       // first so closing the channel doesn't re-enter _handleWsDisconnect.
       _telemetry('warn', 'asr.failover', 'handshake_stalled',
           {'ep': '$ep', 'attempt': attempt, 'session_id': _protocolSessionId});
-      if (!_harmony.socketAnswered) _recordAsrPathFailure(ep, 'handshake_stall');
+      if (!_yakgrid.socketAnswered) _recordAsrPathFailure(ep, 'handshake_stall');
       await _wsSub?.cancel();
       _wsSub = null;
       await _wsChannel?.close();
@@ -2000,7 +2000,7 @@ class AsrService implements VoiceEngine {
     if (sessionId == null || channel == null) return false;
 
     _protocolReady = false;
-    _harmony.newSocket();
+    _yakgrid.newSocket();
     final completer = Completer<int>();
     _protocolStartAck = completer;
     try {

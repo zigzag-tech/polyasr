@@ -125,7 +125,7 @@ void main() {
       final sleep = batchServiceRetrySleep(
           refusal: 10, attempt: 0, unavailableUntil: until, now: now);
       expect(sleep.inMilliseconds, greaterThanOrEqualTo(10000),
-          reason: 'never shortened to harmonyRetryDelay 8s when cooldown is 10s');
+          reason: 'never shortened to yakgridRetryDelay 8s when cooldown is 10s');
       expect(batchRetrySleepFitsBudget(sleep, now.add(const Duration(seconds: 45)), now),
           isTrue);
       expect(batchRetrySleepFitsBudget(sleep, now.add(const Duration(seconds: 9)), now),
@@ -136,7 +136,7 @@ void main() {
       expect(orderAtWake, isNotEmpty);
     });
 
-    test('earliest 30s cooldown with short harmonyRetryDelay raises sleep to >=30s', () {
+    test('earliest 30s cooldown with short yakgridRetryDelay raises sleep to >=30s', () {
       final now = DateTime(2026, 12, 28, 21, 0, 0);
       final until = {
         a.id: now.add(const Duration(seconds: 30)),
@@ -145,7 +145,7 @@ void main() {
       final sleep = batchServiceRetrySleep(
           refusal: 1, attempt: 0, unavailableUntil: until, now: now);
       expect(sleep.inMilliseconds, greaterThanOrEqualTo(30000),
-          reason: 'harmonyRetryDelay 1s floor is raised to 30s cooldown expiry');
+          reason: 'yakgridRetryDelay 1s floor is raised to 30s cooldown expiry');
       expect(batchRetrySleepFitsBudget(sleep, now.add(const Duration(seconds: 20)), now),
           isFalse);
       expect(batchRetrySleepFitsBudget(sleep, now.add(const Duration(seconds: 45)), now),
@@ -160,8 +160,8 @@ void main() {
       };
       final sleep = batchServiceRetrySleep(
           refusal: 30, attempt: 0, unavailableUntil: until, now: now);
-      // Floor at harmonyRetryDelay(30) = 8s, never lowered to 1s.
-      expect(sleep, harmonyRetryDelay(30, 0));
+      // Floor at yakgridRetryDelay(30) = 8s, never lowered to 1s.
+      expect(sleep, yakgridRetryDelay(30, 0));
       final wakeAt = now.add(sleep);
       // Even with b as deprioritize, still-cooling b is NOT in pass output alongside a.
       final orderAtWake = orderBatchPassEndpoints(
@@ -390,7 +390,7 @@ void main() {
         expect(scheduled, isNotEmpty);
         expect(scheduled.first['attempt'], isNotNull);
         expect(scheduled.first['delay_ms'], greaterThanOrEqualTo(8000),
-            reason: 'harmonyRetryDelay(30) 8s floor is never shortened below it');
+            reason: 'yakgridRetryDelay(30) 8s floor is never shortened below it');
       },
       timeout: const Timeout(Duration(seconds: 25)),
     );

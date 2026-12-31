@@ -276,11 +276,11 @@ def test_interleaved_coload_ws_sessions_and_resume(monkeypatch, tmp_path):
 
     with TestClient(mod.app) as c, ExitStack() as stack:
         monkeypatch.setattr(mod, "FAKE_TRANSCRIBE", False)
-        # A: default ordinary unit. B: FS via start.unit. C: FS via X-Harmony-Unit header.
+        # A: default ordinary unit. B: FS via start.unit. C: FS via X-YakGrid-Unit header.
         ws_a = stack.enter_context(c.websocket_connect("/ws/transcribe"))
         ws_b = stack.enter_context(c.websocket_connect("/ws/transcribe"))
         ws_c = stack.enter_context(c.websocket_connect(
-            "/ws/transcribe", headers={"X-Harmony-Unit": "asr_first_speaker"}))
+            "/ws/transcribe", headers={"X-YakGrid-Unit": "asr_first_speaker"}))
         sid_a, sid_b, sid_c = (f"sess-a-{time.monotonic_ns()}",
                                f"sess-b-{time.monotonic_ns()}",
                                f"sess-c-{time.monotonic_ns()}")
@@ -379,7 +379,7 @@ def test_unknown_unit_never_falls_back_to_ordinary_model(monkeypatch, tmp_path):
         # Also on coload server, bogus units are rejected on WS and HTTP.
         r = c.post("/v1/audio/transcriptions",
                    files={"file": ("a.wav", _wav_bytes(), "audio/wav")},
-                   headers={"X-Harmony-Unit": "asr_first_speaker"})
+                   headers={"X-YakGrid-Unit": "asr_first_speaker"})
         assert r.status_code == 400, r.text
         assert r.json()["detail"]["error"] == "unknown_unit"
         r = c.post("/v1/audio/transcriptions?unit=bogus",
@@ -402,7 +402,7 @@ def test_batch_unit_selection_and_failed_activation_bypass(monkeypatch, tmp_path
         r = c.post("/v1/audio/transcriptions", files=files)
         assert r.status_code == 200 and r.json()["text"] == "ordbatch-text"
         r = c.post("/v1/audio/transcriptions", files=files,
-                   headers={"X-Harmony-Unit": "asr_first_speaker"})
+                   headers={"X-YakGrid-Unit": "asr_first_speaker"})
         assert r.status_code == 200 and r.json()["text"] == "fsbatch-text"
         r = c.post("/v1/audio/transcriptions?unit=asr_first_speaker", files=files)
         assert r.status_code == 200 and r.json()["text"] == "fsbatch-text"
@@ -414,12 +414,12 @@ def test_batch_unit_selection_and_failed_activation_bypass(monkeypatch, tmp_path
         monkeypatch.setattr(mod.backend_controller, "error", "ordinary load failed")
         r_ord = c.post("/v1/audio/transcriptions", files=files)
         r_fs = c.post("/v1/audio/transcriptions", files=files,
-                      headers={"X-Harmony-Unit": "asr_first_speaker"})
+                      headers={"X-YakGrid-Unit": "asr_first_speaker"})
         assert r_ord.status_code == 503
         assert r_fs.status_code == 200 and r_fs.json()["text"] == "fsbatch-text"
 
         r_bad = c.post("/v1/audio/transcriptions", files=files,
-                       headers={"X-Harmony-Unit": "bogus"})
+                       headers={"X-YakGrid-Unit": "bogus"})
         assert r_bad.status_code == 400
         assert r_bad.json()["detail"]["error"] == "unknown_unit"
 
@@ -617,7 +617,7 @@ def test_probe_units_auto_adds_fs_unit_with_footprint_and_model(tmp_path):
                 {"kind": "asr", "footprint": {"vram_bytes": 8_000_000_000}},
                 {"kind": "align", "footprint": {"vram_bytes": 6_000_000_000}},
             ],
-            "units_probe": [sys.executable, str(ROOT / "harmony_units.py")],
+            "units_probe": [sys.executable, str(ROOT / "yakgrid_units.py")],
             "env": {**base_env, **env_extra},
         }
 
@@ -659,7 +659,7 @@ def test_probe_units_auto_adds_fs_unit_with_footprint_and_model(tmp_path):
     assert fs_explicit["attributes"]["first_speaker"] is True
 
     # Non-FS probe rows keep their exact {kind, attributes} shape.
-    raw = subprocess.run([sys.executable, str(ROOT / "harmony_units.py")],
+    raw = subprocess.run([sys.executable, str(ROOT / "yakgrid_units.py")],
                          capture_output=True, text=True, check=True, timeout=30,
                          env={**os.environ, "POLYASR_FIRST_SPEAKER": "0",
                               "POLYASR_FIRST_SPEAKER_COLOAD": "1",
@@ -671,7 +671,7 @@ def test_probe_units_auto_adds_fs_unit_with_footprint_and_model(tmp_path):
             assert set(row) == {"kind", "attributes"}
 
     # Invalid/non-positive VRAM override falls back to platform default.
-    from harmony_units import fs_vram_bytes
+    from yakgrid_units import fs_vram_bytes
     assert fs_vram_bytes({"POLYASR_FIRST_SPEAKER_VRAM_BYTES": "0"}, "linux") == 8_000_000_000
     assert fs_vram_bytes({"POLYASR_FIRST_SPEAKER_VRAM_BYTES": "-5"}, "linux") == 8_000_000_000
     assert fs_vram_bytes({"POLYASR_FIRST_SPEAKER_VRAM_BYTES": "abc"}, "darwin") == 5_000_000_000
@@ -679,7 +679,7 @@ def test_probe_units_auto_adds_fs_unit_with_footprint_and_model(tmp_path):
 
 
 def test_resolve_request_unit_precedence_and_privacy():
-    from harmony_units import UnknownUnitError, resolve_request_unit
+    from yakgrid_units import UnknownUnitError, resolve_request_unit
     avail = {"asr", "asr_first_speaker"}
     base = dict(available_units=avail, default_unit="asr")
     assert resolve_request_unit(**base) == "asr"

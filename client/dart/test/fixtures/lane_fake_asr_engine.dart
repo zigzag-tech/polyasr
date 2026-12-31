@@ -58,7 +58,7 @@ class LaneFakeAsrEngine {
   int? partialFromSeq;
   bool _partialSent = false;
 
-  /// Answer `start` with `warming` first, as Harmony does while the engine loads.
+  /// Answer `start` with `warming` first, as YakGrid does while the engine loads.
   bool warmOnStart = false;
 
   /// What the engine "recognized", for whatever it is asked.

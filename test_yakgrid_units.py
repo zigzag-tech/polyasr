@@ -1,4 +1,4 @@
-"""polyasr's Harmony units declare their attributes once (harmony_units.py), and both
+"""polyasr's YakGrid units declare their attributes once (yakgrid_units.py), and both
 servers use that declaration for every unit they register."""
 import json
 import re
@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from harmony_units import UNIT_ATTRIBUTES
+from yakgrid_units import UNIT_ATTRIBUTES
 
 ROOT = Path(__file__).resolve().parent
 
@@ -21,7 +21,7 @@ def test_every_unit_both_servers_register_carries_its_declared_attributes():
 
 
 def test_the_probe_prints_the_rows_a_process_node_merges():
-    out = subprocess.run([sys.executable, str(ROOT / "harmony_units.py")], capture_output=True,
+    out = subprocess.run([sys.executable, str(ROOT / "yakgrid_units.py")], capture_output=True,
                          text=True, check=True, timeout=30)
     rows = json.loads(out.stdout)
     assert {r["kind"] for r in rows} == {"asr", "align", "diarize"}
@@ -34,7 +34,7 @@ def test_a_first_speaker_server_offers_only_its_own_unit():
     here = Path(__file__).resolve().parent
 
     def rows(flag):
-        out = subprocess.run([sys.executable, str(here / "harmony_units.py")], capture_output=True, text=True,
+        out = subprocess.run([sys.executable, str(here / "yakgrid_units.py")], capture_output=True, text=True,
                              check=True, env={**os.environ, "POLYASR_FIRST_SPEAKER": flag}).stdout
         return {r["kind"]: r["attributes"] for r in json.loads(out)}
 
@@ -56,7 +56,7 @@ def test_coload_probe_offers_both_asr_units_with_distinct_models(tmp_path):
            "POLYASR_FIRST_SPEAKER_COLOAD": "1",
            "POLYASR_FIRST_SPEAKER_MODEL": str(fs_dir)}
     env.pop("FIRST_SPEAKER_MODEL", None)
-    out = subprocess.run([sys.executable, str(here / "harmony_units.py")], capture_output=True,
+    out = subprocess.run([sys.executable, str(here / "yakgrid_units.py")], capture_output=True,
                          text=True, check=True, env=env, timeout=30).stdout
     rows = {r["kind"]: r["attributes"] for r in json.loads(out)}
     assert set(rows) == {"asr", "asr_first_speaker", "align", "diarize"}

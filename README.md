@@ -92,25 +92,25 @@ polyasr embeds the `AsrModelManager` (`polyasr_manager.py`), mirroring polytts'
 
 `GET /health` reports the manager status; `POST /model/unload` force-evicts now.
 
-### Who is asking — `X-Harmony-Owner`
+### Who is asking — `X-YakGrid-Owner`
 
 A hub that authenticated a caller relays who they are on every engine request:
 
-    X-Harmony-Owner: benchday:acct_b
+    X-YakGrid-Owner: benchday:acct_b
 
-The header name and its semantics are owned by `livestack/HARMONY.md` → "Who
+The header name and its semantics are owned by `livestack/YAKGRID.md` → "Who
 is asking": the header is an **assertion, not a credential** — the fleet
 broker resolves the owner against the engine's own delegating token, so a
 caller cannot name an owner the engine's principal was not granted. Absent
 header means the engine charges the request to its own identity, and the
 ledger marks the admission `owner_asserted: false`.
 
-polyasr is a passive Harmony node today: its identity-bearing surface is the
+polyasr is a passive YakGrid node today: its identity-bearing surface is the
 `/livestack` lease (`owner_id`), which a hub-fronted caller sets to the
 asserted owner, and this process holds no inbound-header → admission path of
 its own. When a hub fronts this engine through an admitting surface, the
-engine forwards `X-Harmony-Owner` as the owner at that call, exactly as
-harmony-llm does (see `yakgrid/python/examples/harmony-llm/server.py`).
+engine forwards `X-YakGrid-Owner` as the owner at that call, exactly as
+yakgrid-llm does (see `yakgrid/python/examples/yakgrid-llm/server.py`).
 
 ## API
 
@@ -314,10 +314,10 @@ decides whose words count. Every byte up to the stop is decoded; the VAD only ch
 behind the first one, whose text is already known (`first_speaker.py`), so the model can tell who the
 speaker is. A piece where only others talk adds nothing. Do not set it for an ordinary model: that one
 would write everybody.
-Run it as its own service beside the ordinary one: it registers with Harmony as node kind
+Run it as its own service beside the ordinary one: it registers with YakGrid as node kind
 `polyasr_first_speaker`, unit `asr_first_speaker`, so nobody asking for ordinary speech recognition is
 sent to it (a meeting would lose everyone but the first speaker). A router whose callers are all
-dictation asks for it with livestack's `HARMONY_ROUTER_DICTATION_KINDS_FIRST=polyasr_first_speaker`.
+dictation asks for it with livestack's `YAKGRID_ROUTER_DICTATION_KINDS_FIRST=polyasr_first_speaker`.
 On the CUDA server `POLYASR_FIRST_SPEAKER_MODEL` is the merged model's directory, and native streaming
 is off: the model is trained on whole pieces. On MLX the model defaults to `POLYASR_MODEL` and can also
 be set with `POLYASR_FIRST_SPEAKER_MODEL`.
@@ -343,7 +343,7 @@ off. Dedicated `POLYASR_FIRST_SPEAKER=1` ignores the coload flag and still expos
 
 For a livestack `process_node` worker (`node-8766.json`), setting `POLYASR_FIRST_SPEAKER_COLOAD=1`
 and `POLYASR_FIRST_SPEAKER_MODEL` in the node's `env` (with `POLYASR_COLOAD` unset or `"1"`) is enough
-for `units_probe` (`harmony_units.py`) to expose `asr_first_speaker` on the facade without editing
+for `units_probe` (`yakgrid_units.py`) to expose `asr_first_speaker` on the facade without editing
 `units`: the `asr_first_speaker` probe row is the only row that also carries a top-level
 `"footprint": {"vram_bytes": ...}`, and `process_node.probe_units` auto-adds provider-declared rows
 that carry `kind`, `attributes` and `footprint` (non-FS probe rows keep their `{kind, attributes}`
@@ -352,12 +352,12 @@ and `attributes` override the probe's values.
 
 Selecting the unit on a coload server:
 
-- `WS /ws/transcribe`: `start` / `resume` JSON `"unit"` > `X-Harmony-Unit` header > `?unit=` query param >
+- `WS /ws/transcribe`: `start` / `resume` JSON `"unit"` > `X-YakGrid-Unit` header > `?unit=` query param >
   default `ASR_UNIT`. `start` JSON `"first_speaker": true` also maps to `asr_first_speaker` when `"unit"`
   is absent. A `resume` that omits `unit` (and header/query) continues on the stored session's unit.
   `resume` (or `start` on an existing sessionId) with an explicit unit that differs from the session's
   unit is rejected (`resume unit does not match the original session`).
-- `POST /v1/audio/transcriptions`: `X-Harmony-Unit` header or `?unit=` query parameter (multipart fields
+- `POST /v1/audio/transcriptions`: `X-YakGrid-Unit` header or `?unit=` query parameter (multipart fields
   are untouched) > `ASR_UNIT`.
 
 **Privacy invariant:** a requested unit must be in `_UNITS` and be either `"asr"` or `"asr_first_speaker"`.

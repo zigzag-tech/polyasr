@@ -29,7 +29,7 @@ def test_evidence_rejects_unknown_metrics_and_unbounded_configuration():
 
 
 def test_inventory_publishes_flat_fields_for_fleet_admit_requires():
-    from harmony_units import model_family
+    from yakgrid_units import model_family
     got = inventory(backend="r2t2", model="netease-youdao/Confucius4-R2T2",
                     model_revision="rev", streaming="native", evidence=AsrEvidence())
     assert got["asr_family"] == "confucius4-r2t2"

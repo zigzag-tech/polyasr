@@ -66,7 +66,7 @@ extension _EndpointTiers on AsrService {
     if (startedAt == null) return;
     _recordedFirstPartialLatency = true;
     final ms = DateTime.now().difference(startedAt).inMilliseconds;
-    if (_harmony.socketWarmingAt != null) {
+    if (_yakgrid.socketWarmingAt != null) {
       _telemetry('info', 'asr.picker', 'latency_not_scored', {
         'ep': ep.toString(),
         'ms': ms,

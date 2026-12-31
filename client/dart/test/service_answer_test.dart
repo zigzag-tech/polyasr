@@ -358,9 +358,9 @@ void main() {
   });
 
   test('retry delay honours retryAfterS within bounds', () {
-    expect(harmonyRetryDelay(30, 0), const Duration(seconds: 8));
-    expect(harmonyRetryDelay(null, 0), const Duration(seconds: 1));
-    expect(harmonyRetryDelay(null, 5), const Duration(seconds: 8));
-    expect(harmonyRetryDelay(2, 3), const Duration(seconds: 2));
+    expect(yakgridRetryDelay(30, 0), const Duration(seconds: 8));
+    expect(yakgridRetryDelay(null, 0), const Duration(seconds: 1));
+    expect(yakgridRetryDelay(null, 5), const Duration(seconds: 8));
+    expect(yakgridRetryDelay(2, 3), const Duration(seconds: 2));
   });
 }
