@@ -13,6 +13,7 @@ import 'src/audio_spool.dart';
 import 'src/batch_diagnosis.dart';
 import 'src/batch_failure_note.dart';
 import 'src/batch_post.dart';
+import 'src/context_echo.dart';
 import 'src/dictation_session.dart';
 import 'src/node_manifest.dart';
 import 'src/platform_free.dart';
@@ -1683,6 +1684,15 @@ class AsrService implements VoiceEngine {
           'recognized_through_seq': _intField(data, 'recognizedThroughSeq'),
         });
         if (session == null) return;
+        if (session.frontierFrozen && !session.isFinalized && echoesContext(text, _context)) {
+          // Not what was said (src/context_echo.dart). Batch owns the recording now, without the names.
+          _telemetry('warn', 'asr.capture', 'context_echo_refused', {
+            'source': 'streaming', 'session_id': session.sessionId, 'chars': text.length,
+          });
+          _context = null;
+          _enterBatchRecovery('context_echo');
+          return;
+        }
         final arbitration = _offerFinal(
           session: session,
           sessionId: (data['sessionId'] as String?) ?? session.sessionId,

@@ -8,6 +8,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:asr_client/asr_client.dart';
+import 'package:asr_client/src/context_echo.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'fixtures/dictation_fixtures.dart';
@@ -80,6 +81,64 @@ void main() {
     addTearDown(() => server.close(force: true));
     return server;
   }
+
+  group('a transcript that is the list of names it was given', () {
+    const names = 'Jingway Meshlink Livestack YakGrid Kestrelia Tarnowski';
+    const echo = 'Kestrelia Tarnowski YakGrid Jingway Livestack Meshlink';
+
+    /// Answers with the list while it is given names, and with [said] when it is not.
+    Future<(HttpServer, List<bool>)> startEchoingHost(String said) async {
+      final given = <bool>[];
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((request) async {
+        if (request.uri.path.contains('health')) return request.response.close();
+        final body = String.fromCharCodes(await request.expand((b) => b).toList());
+        given.add(body.contains('name="context"'));
+        request.response.headers.contentType = ContentType.json;
+        request.response.write('{"text":"${given.last ? echo : said}"}');
+        await request.response.close();
+      });
+      addTearDown(() => server.close(force: true));
+      return (server, given);
+    }
+
+    test('streaming: refused, and the recording is transcribed without the names', () async {
+      final (host, given) = await startEchoingHost('Kestrelia still depends on Tarnowski');
+      service.endpoints = [AsrEndpoint('127.0.0.1', host.port)];
+      await service.startStreaming(context: names);
+      await pumpUntil(() => transports.created.isNotEmpty);
+      final transport = await completeHandshake(transports.latest);
+      recorder.emit(pcm(3200, 1));
+      await pumpUntil(() => service.session!.capturedSeq == 1);
+      final stopping = service.stopStreaming();
+      await pumpUntil(() => transport.controlOfType('stop') != null);
+      final stop = transport.controlOfType('stop')!;
+      transport.deliver({
+        'type': 'final', 'final': echo, 'sessionId': stop['sessionId'],
+        'stopId': stop['stopId'], 'recognizedThroughSeq': stop['finalCapturedSeq'],
+      });
+      await pumpUntil(() => finals.isNotEmpty);
+      await stopping;
+      expect(finals, ['Kestrelia still depends on Tarnowski']);
+      expect(given, [false]);
+      expect(blocked, isEmpty);
+    });
+
+    test('batch: asked again without the names', () async {
+      final (host, given) = await startEchoingHost('Kestrelia is ready');
+      service.endpoints = [AsrEndpoint('127.0.0.1', host.port)];
+      final wav = File('${spoolRoot.path}/a.wav')..writeAsBytesSync(List.filled(4096, 1));
+      expect(await service.transcribeFile(wav.path, context: names), 'Kestrelia is ready');
+      expect(given, [true, false]);
+    });
+
+    test('control: a sentence with several of the names is delivered as it is', () {
+      expect(echoesContext('ask Jingway to bump Meshlink, Livestack and YakGrid', names), isFalse);
+      expect(echoesContext('Kestrelia 现在还依赖 Tarnowski 吗？', names), isFalse);
+      expect(echoesContext('Kestrelia 现在还依赖 $names', names), isTrue);
+      expect(echoesContext(echo, null), isFalse);
+    });
+  });
 
   test('a drop after stop resumes the SAME finalization', () async {
     // Two routes so the drop can fail over rather than going straight to batch.

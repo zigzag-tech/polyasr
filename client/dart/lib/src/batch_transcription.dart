@@ -82,6 +82,12 @@ extension _BatchTranscription on AsrService {
       timeout: timeout ?? const Duration(seconds: 60),
       onBytesTransmitted: (b) => onBytesTransmitted?.call(b),
     );
+    if (result.ok && echoesContext(result.text ?? '', context)) {
+      _telemetry('warn', 'asr.batch', 'context_echo_refused', {
+        'source': 'batch', 'ep': ep.toString(), 'chars': result.text!.length,
+      });
+      return _httpBatchOn(ep, wavFile, timeout: timeout);
+    }
     if (result.ok) {
       _currentEndpoint = ep;
       _recordEndpointSuccess(ep);
